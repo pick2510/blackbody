@@ -13,6 +13,11 @@ CHANGELOG
 * Save render now saves what is shown, including the display mode, edges
   and alignment
 * Fixed the Overlay inset of FLIR thermograms being one pixel too small
+* Spots are shown in Overlay mode too, on the thermal inset, where they can
+  be moved and added, and the temperature tooltip works there as well
+* Spot labels show the name with the temperature on the line below
+* Measurement names stored as bare numbers (e.g. "1" on the FLIR Edge Pro)
+  are shown with FLIR's prefix ("Sp1"), so new spots continue the numbering
 
 # 2.3.0 (2026-08-29)
 * Thermograms from DJI drones with a FLIR Tau camera (Zenmuse XT, XTR, and
