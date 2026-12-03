@@ -190,7 +190,9 @@ impl AppState {
         let Some(thermogram) = thermogram.as_ref() else { return };
         let measurements = self.measurements.borrow();
         draw_measurement_overlay(ctx, &measurements, scale, off_x, off_y);
-        draw_spot_labels(ctx, thermogram, &measurements, self.temp_unit.get(), scale, off_x, off_y);
+        let size = (width as f64, height as f64);
+        let transform = (scale, off_x, off_y);
+        draw_spot_labels(ctx, thermogram, &measurements, self.temp_unit.get(), transform, size);
     }
 
     /// Measurements are drawn, and spots can be dragged, only on the thermal
@@ -308,18 +310,23 @@ impl AppState {
     fn connect_pan(this: &Rc<Self>) {
         let drag = gtk4::GestureDrag::new();
         // Pan: scroll position at drag start. Spot drag: pointer position at
-        // drag start, in image-widget coordinates.
+        // drag start, in scrolled-window coordinates, so it stays valid if
+        // the view scrolls mid-drag.
         let start = Rc::new(Cell::new((0.0, 0.0)));
+        // Whether this gesture began on a spot. Kept apart from
+        // `dragged_spot`, which a file load or removal may clear mid-drag:
+        // the rest of such a gesture must then do nothing, not pan.
+        let spot_drag = Rc::new(Cell::new(false));
 
         let that = this.clone();
         let start_pos = start.clone();
+        let is_spot_drag = spot_drag.clone();
         drag.connect_drag_begin(move |_, x, y| {
-            let spot = that.sw_to_image(x, y).and_then(|(ix, iy)| {
-                that.spot_at(ix, iy).map(|idx| (idx, ix, iy))
-            });
-            if let Some((idx, ix, iy)) = spot {
+            let spot = that.sw_to_image(x, y).and_then(|(ix, iy)| that.spot_at(ix, iy));
+            is_spot_drag.set(spot.is_some());
+            if let Some(idx) = spot {
                 that.dragged_spot.set(Some(idx));
-                start_pos.set((ix, iy));
+                start_pos.set((x, y));
                 that.apply_cursor();
                 return;
             }
@@ -328,10 +335,15 @@ impl AppState {
         });
 
         let that = this.clone();
+        let is_spot_drag = spot_drag.clone();
         drag.connect_drag_update(move |_, dx, dy| {
             let (x0, y0) = start.get();
-            if let Some(idx) = that.dragged_spot.get() {
-                that.move_spot(idx, x0 + dx, y0 + dy);
+            if is_spot_drag.get() {
+                if let (Some(idx), Some((ix, iy))) =
+                    (that.dragged_spot.get(), that.sw_to_image(x0 + dx, y0 + dy))
+                {
+                    that.move_spot(idx, ix, iy);
+                }
                 return;
             }
             let sw = &that.ui.canvas.scrolled_window;
@@ -341,6 +353,7 @@ impl AppState {
 
         let that = this.clone();
         drag.connect_drag_end(move |_, _, _| {
+            spot_drag.set(false);
             if that.dragged_spot.take().is_some() {
                 that.apply_cursor();
             }
@@ -637,16 +650,18 @@ fn spot_arm(scale: f64) -> f64 {
 }
 
 /// Write each spot's label and temperature beside its crosshair, with the
-/// same dark casing as the markers so it reads on any palette.
+/// same dark casing as the markers so it reads on any palette. `transform`
+/// is (scale, off_x, off_y) from `fit_transform`; `size` is the drawing
+/// area's, used to keep labels inside it.
 fn draw_spot_labels(
     ctx: &cairo::Context,
     thermogram: &Thermogram,
     measurements: &[Measurement],
     unit: TempUnit,
-    scale: f64,
-    off_x: f64,
-    off_y: f64,
+    transform: (f64, f64, f64),
+    size: (f64, f64),
 ) {
+    let (scale, off_x, off_y) = transform;
     ctx.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
     ctx.set_font_size(12.0);
     let arm = spot_arm(scale);
@@ -659,7 +674,10 @@ fn draw_spot_labels(
         };
         let cx = off_x + (*x as f64 + 0.5) * scale;
         let cy = off_y + (*y as f64 + 0.5) * scale;
-        ctx.move_to(cx + arm + 3.0, cy - arm - 3.0);
+        let (text_w, text_h) =
+            ctx.text_extents(&text).map(|e| (e.x_advance(), e.height())).unwrap_or((0.0, 0.0));
+        let (tx, ty) = label_origin(cx, cy, arm + 3.0, text_w, text_h, size);
+        ctx.move_to(tx, ty);
         ctx.text_path(&text);
     }
     ctx.set_source_rgba(0.0, 0.0, 0.0, 0.8);
@@ -667,6 +685,28 @@ fn draw_spot_labels(
     let _ = ctx.stroke_preserve();
     ctx.set_source_rgb(1.0, 1.0, 1.0);
     let _ = ctx.fill();
+}
+
+/// Baseline origin for a text_w×text_h label beside a crosshair at (cx, cy):
+/// above-right by default, flipped left or below where it would leave the
+/// drawing area, and finally clamped into it.
+fn label_origin(
+    cx: f64,
+    cy: f64,
+    gap: f64,
+    text_w: f64,
+    text_h: f64,
+    (width, height): (f64, f64),
+) -> (f64, f64) {
+    let mut tx = cx + gap;
+    if tx + text_w > width {
+        tx = cx - gap - text_w;
+    }
+    let mut ty = cy - gap;
+    if ty - text_h < 0.0 {
+        ty = cy + gap + text_h;
+    }
+    (tx.clamp(0.0, (width - text_w).max(0.0)), ty.clamp(text_h.min(height), height))
 }
 
 /// Scale and top-left offset of an img_w×img_h image fitted into a widget
@@ -717,7 +757,18 @@ fn widget_to_image_clamped(
 
 #[cfg(test)]
 mod tests {
-    use super::{widget_to_image, widget_to_image_clamped};
+    use super::{label_origin, widget_to_image, widget_to_image_clamped};
+
+    #[test]
+    fn labels_flip_to_stay_inside() {
+        let size = (640.0, 480.0);
+        // Room above-right: default placement.
+        assert_eq!(label_origin(100.0, 100.0, 9.0, 80.0, 10.0, size), (109.0, 91.0));
+        // At the right edge: flips to the left of the crosshair.
+        assert_eq!(label_origin(639.0, 100.0, 9.0, 80.0, 10.0, size), (550.0, 91.0));
+        // At the top edge: flips below the crosshair.
+        assert_eq!(label_origin(100.0, 2.0, 9.0, 80.0, 10.0, size), (109.0, 21.0));
+    }
 
     #[test]
     fn clamped_mapping_pins_to_edges() {
