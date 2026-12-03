@@ -1,7 +1,7 @@
 # CI for this fork only (pick2510/blackbody). Upstream builds with
 # bitbucket-pipelines.yml; this ports its Windows (moved from MINGW64 to
-# UCRT64) and source steps to GitHub Actions and adds Linux tests and a
-# macOS app bundle. Lives only on this
+# UCRT64) and source steps to GitHub Actions and adds Linux tests, a Linux
+# AppImage (with zsync update data) and a macOS app bundle. Lives only on this
 # fork's main: keep .github/ out of pull requests to upstream.
 name: Build
 
@@ -144,6 +144,40 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
+  appimage:
+    name: Linux AppImage (x86_64)
+    needs: version
+    runs-on: ubuntu-latest
+    # Debian 13: new enough for libadwaita 1.7, old enough (glibc 2.41)
+    # for the AppImage to run on most current distributions.
+    container: docker.io/library/debian:trixie
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Install dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends build-essential meson \
+            ninja-build pkg-config gettext libgtk-4-dev libadwaita-1-dev \
+            libbz2-dev desktop-file-utils appstream curl ca-certificates file \
+            librsvg2-common adwaita-icon-theme hicolor-icon-theme
+          # build-aux/cargo.sh says #!/bin/sh but uses bash's [[ ]]; under
+          # Debian's dash that test fails and it silently builds debug.
+          ln -sf bash /usr/bin/sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - name: AppImage
+        run: bash .github/scripts/appimage.sh "$VERSION" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blackbody-appimage
+          path: |
+            dist/*.AppImage
+            dist/*.AppImage.zsync
+          if-no-files-found: error
+
   macos:
     name: macOS (Apple Silicon)
     needs: version
@@ -206,7 +240,7 @@ jobs:
   release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/release-')
-    needs: [version, linux, windows, macos, source]
+    needs: [version, linux, appimage, windows, macos, source]
     runs-on: ubuntu-latest
     permissions:
       contents: write
