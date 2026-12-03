@@ -135,8 +135,9 @@ impl ThermogramTrait for FlirThermogram {
         self.thermogram.measurements.iter().map(Into::into).collect()
     }
 
-    /// The embedded crop (`x1..x2`, `y1..y2`), scaled by the real-to-IR ratio and centered
-    /// on the visual light image, shifted by the stored offsets.
+    /// The embedded crop (`x1..=x2`, `y1..=y2`: FLIR stores the last column and row
+    /// included, e.g. 0 and 479 for a full 480-wide frame), scaled by the real-to-IR ratio
+    /// and centered on the visual light image, shifted by the stored offsets.
     fn pip_geometry(&self) -> Option<PipGeometry> {
         let pip = self.thermogram.pip_info.as_ref()?;
         let thermal = self.thermal();
@@ -144,8 +145,9 @@ impl ThermogramTrait for FlirThermogram {
 
         let x1 = i64::from(pip.x1).clamp(0, ir_w);
         let y1 = i64::from(pip.y1).clamp(0, ir_h);
-        let x2 = i64::from(pip.x2).clamp(0, ir_w);
-        let y2 = i64::from(pip.y2).clamp(0, ir_h);
+        // Inclusive end coordinates; +1 makes them exclusive.
+        let x2 = (i64::from(pip.x2) + 1).clamp(0, ir_w);
+        let y2 = (i64::from(pip.y2) + 1).clamp(0, ir_h);
         if x2 <= x1 || y2 <= y1 {
             warn!("PiP crop region is empty");
             return None;
@@ -246,16 +248,17 @@ mod tests {
         assert_eq!([img.width(), img.height()], [640, 480]);
     }
 
-    /// Sample stores crop 22..96 × 16..72, ratio 1.3134, offsets (9, -1); on its 120×90 thermal
-    /// and 640×480 visual that scales by 640/120/1.3134 ≈ 4.06 and centers at (179, 126).
+    /// Sample stores crop 22..=96 × 16..=72 (75 × 57 px; the ends are inclusive), ratio 1.3134,
+    /// offsets (9, -1); on its 120×90 thermal and 640×480 visual that scales by
+    /// 640/120/1.3134 ≈ 4.06 to 305 × 231 and centers at (177, 124).
     #[test]
     fn pip_geometry_translates_stored_form() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/thermograms/flir_e5_2-pip.jpg");
         let t = FlirThermogram::from_file(Path::new(path)).expect("test thermogram");
         let geometry = t.pip_geometry().expect("geometry present");
 
-        assert_eq!(geometry.source, PipRect { x: 22, y: 16, width: 74, height: 56 });
-        assert_eq!(geometry.destination, PipRect { x: 179, y: 126, width: 300, height: 227 });
+        assert_eq!(geometry.source, PipRect { x: 22, y: 16, width: 75, height: 57 });
+        assert_eq!(geometry.destination, PipRect { x: 177, y: 124, width: 305, height: 231 });
     }
 
     /// Pixels inside the destination must differ from the plain visual, pixels outside must not.
@@ -268,8 +271,8 @@ mod tests {
             .expect("pip composite");
         let visual = t.visual().expect("visual");
 
-        // Destination on this sample: x 179, y 126, 300 × 227 (see geometry test)
-        let inside = (179usize + 150, 126usize + 113);
+        // Destination on this sample: x 177, y 124, 305 × 231 (see geometry test)
+        let inside = (177usize + 152, 124usize + 115);
         let outside = (10usize, 10usize);
         assert_ne!(img[inside], visual[inside]);
         assert_eq!(img[outside], visual[outside]);
