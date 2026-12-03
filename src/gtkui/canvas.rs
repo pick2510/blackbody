@@ -156,7 +156,10 @@ impl AppState {
 
     fn connect_mode_toggles(this: &Rc<Self>) {
         let that = this.clone();
-        this.ui.header.mode_group.connect_active_notify(move |_| that.apply_mode());
+        this.ui.header.mode_group.connect_active_notify(move |_| {
+            that.apply_mode();
+            that.ensure_auto_alignment();
+        });
     }
 
     /// Called when the active display mode changes.

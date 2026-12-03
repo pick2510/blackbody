@@ -4,6 +4,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gettextrs::gettext;
 use gtk4::prelude::*;
@@ -17,6 +18,15 @@ use libblackbody::{Thermogram, ThermogramTrait};
 
 /// Manual shift range, as a fraction of the thermal image's width.
 const MANUAL_RANGE: f64 = 0.15;
+
+/// Progress of the automatic fit for the open file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum AlignState {
+    /// Not needed yet: it runs once edges or Overlay mode are in use.
+    NotStarted,
+    Running,
+    Done,
+}
 
 /// Widgets of the "Alignment" section in the palette popover.
 pub(super) struct AlignmentUi {
@@ -78,6 +88,7 @@ impl AppState {
         let that = this.clone();
         ui.auto_check.connect_toggled(move |c| {
             that.align_auto.set(c.is_active());
+            that.ensure_auto_alignment();
             that.update_alignment_status();
             that.draw_render_threaded();
         });
@@ -118,10 +129,10 @@ impl AppState {
     }
 
     /// New file: forget the previous file's fit and manual shift, size the
-    /// sliders to this file, and start the automatic fit in the background.
+    /// sliders to this file, and start the automatic fit if it's needed.
     pub(super) fn reset_alignment(self: &Rc<Self>, thermogram: &Arc<Thermogram>) {
+        self.cancel_auto_alignment();
         self.auto_adjust.set(None);
-        self.aligning.set(false);
         let ui = &self.ui.palette.alignment;
         let range = (thermogram.thermal_shape()[1] as f64 * MANUAL_RANGE).round().max(2.0);
         for scale in [&ui.x_scale, &ui.y_scale] {
@@ -129,35 +140,61 @@ impl AppState {
             scale.set_value(0.0);
         }
         self.manual_shift.set((0.0, 0.0));
-        if thermogram.has_pip() {
-            self.start_auto_alignment(thermogram.clone());
-        }
+        self.ensure_auto_alignment();
         self.update_alignment_status();
     }
 
-    /// Fit the alignment on a worker thread; apply it if the same file is
-    /// still open when it finishes.
+    /// Start the automatic fit for the open file if its result would be
+    /// used (correction on, and edges or Overlay mode in use) and it hasn't
+    /// run yet. Call whenever one of those conditions may have changed.
+    pub(super) fn ensure_auto_alignment(self: &Rc<Self>) {
+        if self.align_state.get() != AlignState::NotStarted || !self.align_auto.get() {
+            return;
+        }
+        if self.edge_opacity.get() <= 0.0 && !self.is_overlay_mode() {
+            return;
+        }
+        let Some(thermogram) = self.thermogram.borrow().clone() else { return };
+        if !thermogram.has_pip() {
+            return;
+        }
+        self.start_auto_alignment(thermogram);
+        self.update_alignment_status();
+    }
+
+    /// Stop a running fit; its result is for a file no longer shown.
+    pub(super) fn cancel_auto_alignment(&self) {
+        if let Some(flag) = self.align_cancel.borrow_mut().take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.align_state.set(AlignState::NotStarted);
+    }
+
+    /// Fit the alignment on a worker thread; apply it unless cancelled.
     fn start_auto_alignment(self: &Rc<Self>, thermogram: Arc<Thermogram>) {
-        self.aligning.set(true);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.align_cancel.borrow_mut() = Some(cancel.clone());
+        self.align_state.set(AlignState::Running);
         let that = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            let worker = thermogram.clone();
+            let worker_cancel = cancel.clone();
             let fit = gio::spawn_blocking(move || {
-                let geometry = worker.pip_geometry()?;
-                let thermal = worker.thermal();
+                let geometry = thermogram.pip_geometry()?;
+                let thermal = thermogram.thermal();
                 let k: Vec<f32> = thermal.pixels().map(|v| v.get::<kelvin>()).collect();
                 let reference = align::thermal_reference(&k, thermal.width(), &geometry)?;
-                align::fit(&reference, &align::photo_luma(&worker.visual()?), &geometry)
+                let photo = align::photo_luma(&thermogram.visual()?);
+                align::fit(&reference, &photo, &geometry, || worker_cancel.load(Ordering::Relaxed))
             })
             .await
             .ok()
             .flatten();
 
-            let current = that.thermogram.borrow().clone();
-            if !current.is_some_and(|c| Arc::ptr_eq(&c, &thermogram)) {
+            if cancel.load(Ordering::Relaxed) {
                 return; // another file was opened meanwhile
             }
-            that.aligning.set(false);
+            that.align_cancel.borrow_mut().take();
+            that.align_state.set(AlignState::Done);
             that.auto_adjust.set(fit.filter(|f| f.is_convincing()).map(|f| f.adjust));
             that.update_alignment_status();
             if that.auto_adjust.get().is_some() && that.align_auto.get() {
@@ -171,11 +208,13 @@ impl AppState {
         let status = &self.ui.palette.alignment.status;
         let text = if !self.align_auto.get() {
             gettext("Using the camera's alignment.")
-        } else if self.aligning.get() {
-            gettext("Checking alignment…")
         } else {
-            match self.auto_adjust.get() {
-                Some(a) => tr(
+            match (self.align_state.get(), self.auto_adjust.get()) {
+                (AlignState::NotStarted, _) => {
+                    gettext("Checked once Edges or Overlay mode are in use.")
+                }
+                (AlignState::Running, _) => gettext("Checking alignment…"),
+                (AlignState::Done, Some(a)) => tr(
                     "Corrected by {} px, {} px (scale {}).",
                     &[
                         &format!("{:+.1}", a.dx),
@@ -183,7 +222,9 @@ impl AppState {
                         &format!("{:.2}", a.scale),
                     ],
                 ),
-                None => gettext("Camera's alignment fits; no correction needed."),
+                (AlignState::Done, None) => {
+                    gettext("Camera's alignment fits; no correction needed.")
+                }
             }
         };
         status.set_label(&text);

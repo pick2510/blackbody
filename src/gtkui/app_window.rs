@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use gettextrs::gettext;
@@ -19,6 +19,7 @@ use libadwaita as adw;
 use uom::si::f32::ThermodynamicTemperature;
 use uom::si::thermodynamic_temperature::kelvin;
 
+use super::alignment::AlignState;
 use super::dialogs::tr;
 use super::palettes::PALETTES;
 use super::ui::Ui;
@@ -66,8 +67,10 @@ pub struct AppState {
     /// The current file's automatic fit, if it convincingly beats the
     /// stored geometry; `None` while computing or when the stored one is kept.
     pub(super) auto_adjust: Cell<Option<Adjust>>,
-    /// Whether the automatic fit for the current file is still running.
-    pub(super) aligning: Cell<bool>,
+    /// Progress of the automatic fit for the current file.
+    pub(super) align_state: Cell<AlignState>,
+    /// Cancels the running automatic fit when the file changes.
+    pub(super) align_cancel: RefCell<Option<Arc<AtomicBool>>>,
     /// The user's extra shift of the photo, in thermal pixels (per file).
     pub(super) manual_shift: Cell<(f64, f64)>,
     /// Working copy of the measurements: starts as the file's own, then the
@@ -114,7 +117,8 @@ impl AppState {
             edge_opacity: Cell::new(0.0),
             align_auto: Cell::new(true),
             auto_adjust: Cell::new(None),
-            aligning: Cell::new(false),
+            align_state: Cell::new(AlignState::NotStarted),
+            align_cancel: RefCell::new(None),
             manual_shift: Cell::new((0.0, 0.0)),
             measurements: RefCell::new(Vec::new()),
             measurement_rows: RefCell::new(Vec::new()),
@@ -338,6 +342,7 @@ impl AppState {
         self.disable_controls();
         self.ui.canvas.placeholder.set_visible(false);
         self.populate_info_sidebar(None);
+        self.cancel_auto_alignment();
         self.measurements.borrow_mut().clear();
         self.dragged_spot.set(None);
         self.populate_measurements_sidebar();

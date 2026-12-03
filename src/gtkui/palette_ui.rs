@@ -40,6 +40,7 @@ impl AppState {
         let that = this.clone();
         scale.connect_value_changed(move |s| {
             that.edge_opacity.set((s.value() / 100.0) as f32);
+            that.ensure_auto_alignment();
             that.draw_render_threaded();
         });
 

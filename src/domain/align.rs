@@ -99,23 +99,39 @@ const SCALE_RANGE: (f64, f64) = (0.9, 1.1);
 /// zero at the stored position: big parallax is rarer than small, and on
 /// ambiguous scenes this keeps the fit near the camera's own calibration.
 const SHIFT_PENALTY: f64 = 0.05;
+/// Upper bound on the photo's working grid, in pixels. Normal files need a
+/// few hundred thousand; geometry with a tiny destination (corrupt or
+/// unusual files) would otherwise blow the photo up without limit.
+const MAX_GRID_PIXELS: f64 = 4.0e6;
 
 /// Find the correction that best lines up `reference`, an image covering
 /// exactly the geometry's thermal source area (for example the thermal data
 /// itself), with `photo`, the visual image. Compares edge directions, which
 /// match across the thermal/visual difference even where contrast doesn't.
-pub fn fit(reference: &LumaF, photo: &LumaF, geometry: &PipGeometry) -> Option<Fit> {
+///
+/// Gives up (returns `None`) as soon as `cancelled` returns true; it is
+/// checked between steps of the search, so a fit for a file that is no
+/// longer shown stops within a few milliseconds.
+pub fn fit(
+    reference: &LumaF,
+    photo: &LumaF,
+    geometry: &PipGeometry,
+    cancelled: impl Fn() -> bool,
+) -> Option<Fit> {
     let (src, dst) = (geometry.source, geometry.destination);
     if [src.width, src.height, dst.width, dst.height].contains(&0) {
         return None;
     }
-    let coarse = Level::new(reference, photo, geometry, COARSE_WIDTH);
-    let fine = Level::new(reference, photo, geometry, FINE_WIDTH);
+    let coarse = Level::new(reference, photo, geometry, COARSE_WIDTH)?;
+    let fine = Level::new(reference, photo, geometry, FINE_WIDTH)?;
 
     // Coarse: the whole range. Shifts are in coarse working pixels.
     let range = (SHIFT_RANGE * COARSE_WIDTH).round();
     let mut best = (f64::MIN, 0.0, 0.0, 1.0);
     for s in steps(SCALE_RANGE.0, SCALE_RANGE.1, 0.02) {
+        if cancelled() {
+            return None;
+        }
         for oy in steps(-range, range, 2.0) {
             for ox in steps(-range, range, 2.0) {
                 let r = coarse.score(ox, oy, s) - penalty(ox, oy, range);
@@ -132,6 +148,9 @@ pub fn fit(reference: &LumaF, photo: &LumaF, geometry: &PipGeometry) -> Option<F
     let fine_range = range * k;
     let mut best = (f64::MIN, bx, by, bs);
     for s in steps(bs - 0.02, bs + 0.02, 0.005) {
+        if cancelled() {
+            return None;
+        }
         for oy in steps(by - 3.0, by + 3.0, 1.0) {
             for ox in steps(bx - 3.0, bx + 3.0, 1.0) {
                 let r = fine.score(ox, oy, s) - penalty(ox, oy, fine_range);
@@ -164,7 +183,8 @@ struct Level {
 }
 
 impl Level {
-    fn new(reference: &LumaF, photo: &LumaF, geometry: &PipGeometry, width: f64) -> Level {
+    /// `None` if the photo's working grid would exceed `MAX_GRID_PIXELS`.
+    fn new(reference: &LumaF, photo: &LumaF, geometry: &PipGeometry, width: f64) -> Option<Level> {
         let (src, dst) = (geometry.source, geometry.destination);
         // Working grid: the source area at about `width` pixels wide.
         let f = width / f64::from(src.width);
@@ -172,14 +192,17 @@ impl Level {
         let reference = Directions::of(&resize(reference, width.round() as u32, wh));
         // Photo at the working scale: p working pixels per visual pixel.
         let p = f / (f64::from(dst.width) / f64::from(src.width));
-        let pw = ((f64::from(photo.width()) * p).round() as u32).max(1);
-        let ph = ((f64::from(photo.height()) * p).round() as u32).max(1);
-        let photo = Directions::of(&resize(photo, pw, ph));
+        let (pw, ph) = (f64::from(photo.width()) * p, f64::from(photo.height()) * p);
+        if pw * ph > MAX_GRID_PIXELS {
+            return None;
+        }
+        let photo =
+            Directions::of(&resize(photo, (pw.round() as u32).max(1), (ph.round() as u32).max(1)));
         let centre = (
             (dst.x as f64 + f64::from(dst.width) / 2.0) * p,
             (dst.y as f64 + f64::from(dst.height) / 2.0) * p,
         );
-        Level { reference, photo, f, centre }
+        Some(Level { reference, photo, f, centre })
     }
 
     /// How well the edge directions agree with the photo shifted by (ox, oy)
@@ -380,7 +403,7 @@ mod tests {
             let (tx, ty) = (sx.div_euclid(2).clamp(0, 199), sy.div_euclid(2).clamp(0, 149));
             *reference.get_pixel(tx as u32, ty as u32)
         });
-        let fit = fit(&reference, &photo, &geometry).unwrap();
+        let fit = fit(&reference, &photo, &geometry, || false).unwrap();
         assert!(fit.is_convincing(), "{fit:?}");
         assert!((fit.adjust.scale - 1.0).abs() <= 0.02, "{fit:?}");
         // The corrected destination starts at (14, -10).
@@ -389,13 +412,32 @@ mod tests {
         assert!((aligned.destination.y + 10).abs() <= 2, "{aligned:?}");
     }
 
+    /// A destination far narrower than the photo would need a huge working
+    /// grid; the fit must refuse instead of allocating it.
+    #[test]
+    fn tiny_destination_is_refused() {
+        let geometry = PipGeometry { source: rect(0, 0, 100, 80), destination: rect(0, 0, 1, 1) };
+        let reference = scene(100, 80);
+        let photo = LumaF::from_pixel(2000, 1500, Luma([100.0]));
+        assert!(fit(&reference, &photo, &geometry, || false).is_none());
+    }
+
+    #[test]
+    fn cancelled_fit_returns_none() {
+        let geometry =
+            PipGeometry { source: rect(0, 0, 200, 150), destination: rect(0, 0, 400, 300) };
+        let reference = scene(200, 150);
+        let photo = LumaF::from_pixel(400, 300, Luma([100.0]));
+        assert!(fit(&reference, &photo, &geometry, || true).is_none());
+    }
+
     #[test]
     fn featureless_scene_is_not_convincing() {
         let geometry =
             PipGeometry { source: rect(0, 0, 100, 80), destination: rect(0, 0, 200, 160) };
         let flat = LumaF::from_pixel(100, 80, Luma([100.0]));
         let photo = LumaF::from_pixel(200, 160, Luma([100.0]));
-        assert!(fit(&flat, &photo, &geometry).is_none_or(|f| !f.is_convincing()));
+        assert!(fit(&flat, &photo, &geometry, || false).is_none_or(|f| !f.is_convincing()));
     }
 
     /// The E5 sample is a close-up: the plants are nearer than the camera's
@@ -413,7 +455,7 @@ mod tests {
         let thermal = t.thermal();
         let k: Vec<f32> = thermal.pixels().map(|v| v.get::<kelvin>()).collect();
         let reference = thermal_reference(&k, thermal.width(), &geometry).unwrap();
-        let fit = fit(&reference, &photo_luma(&t.visual().unwrap()), &geometry).unwrap();
+        let fit = fit(&reference, &photo_luma(&t.visual().unwrap()), &geometry, || false).unwrap();
         assert!(fit.is_convincing(), "{fit:?}");
         assert!(fit.adjust.dx.abs() <= 2.0, "{fit:?}");
         assert!((fit.adjust.dy + 10.0).abs() <= 2.0, "{fit:?}");

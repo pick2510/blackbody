@@ -22,6 +22,9 @@ const GAIN: f32 = 12.0;
 const SIGMA: f32 = 1.5;
 /// Cap on the thermal upscale, bounding memory and render time.
 const MAX_UPSCALE: u32 = 4;
+/// Cap on the rescaled photo, relative to the output. Normal files need
+/// under 3× (the photo covers more than the thermal image).
+const MAX_PHOTO_FACTOR: f64 = 16.0;
 
 /// Output pixels per thermal pixel when edges are drawn on the thermal render:
 /// roughly the photo's resolution over the thermal area, so the edges keep
@@ -57,8 +60,14 @@ pub fn thermal_with_edges(
     let sx = f64::from(dst.width) / f64::from(src.width);
     let sy = f64::from(dst.height) / f64::from(src.height);
     let (kf, k_x, k_y) = (f64::from(k), f64::from(k) / sx, f64::from(k) / sy);
-    let vis_w = ((visual.width() as f64 * k_x).round() as u32).max(1);
-    let vis_h = ((visual.height() as f64 * k_y).round() as u32).max(1);
+    // The photo at that scale. A tiny destination (corrupt or unusual
+    // geometry) would make it huge: refuse rather than allocate it.
+    let (vis_wf, vis_hf) = (visual.width() as f64 * k_x, visual.height() as f64 * k_y);
+    if vis_wf * vis_hf > MAX_PHOTO_FACTOR * f64::from(out_w) * f64::from(out_h) {
+        return None;
+    }
+    let vis_w = (vis_wf.round() as u32).max(1);
+    let vis_h = (vis_hf.round() as u32).max(1);
     let photo = luma(&imageops::resize(
         &to_rgb_image(visual)?,
         vis_w,
@@ -272,6 +281,14 @@ mod tests {
         let g = geometry(rect(0, 0, 10, 10), rect(0, 0, 20, 20));
         let out = thermal_with_edges(&render, &visual, &g, 1.0).unwrap();
         assert!(out.pixels().all(|p| p == GREY));
+    }
+
+    #[test]
+    fn tiny_destination_is_refused() {
+        let render = solid(GREY, 20, 10);
+        let visual = split_photo(2000, 1000);
+        let g = geometry(rect(0, 0, 20, 10), rect(0, 0, 1, 1));
+        assert!(thermal_with_edges(&render, &visual, &g, 1.0).is_none());
     }
 
     #[test]
