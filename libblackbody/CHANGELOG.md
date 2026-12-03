@@ -1,3 +1,9 @@
+# Unreleased
+
+* FLIR `pip_geometry`: the stored crop end (`PiPX2`, `PiPY2`) is the last
+  column/row included, not one past it. The crop was one pixel too small in
+  each direction (e.g. 479 instead of 480 wide on a full-frame crop).
+
 # 0.7.0 (2026-08-13)
 
 * Decode from memory with `Thermogram::from_bytes`; every format struct also

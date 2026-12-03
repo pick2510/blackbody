@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use gettextrs::gettext;
@@ -19,9 +19,11 @@ use libadwaita as adw;
 use uom::si::f32::ThermodynamicTemperature;
 use uom::si::thermodynamic_temperature::kelvin;
 
+use super::alignment::AlignState;
 use super::dialogs::tr;
 use super::palettes::PALETTES;
 use super::ui::Ui;
+use crate::domain::align::Adjust;
 use crate::domain::units::TempUnit;
 use libblackbody::{Error, Measurement, Thermogram, ThermogramTrait};
 
@@ -57,6 +59,20 @@ pub struct AppState {
     pub(super) action_export: SimpleAction,
     pub(super) action_render: SimpleAction,
     pub(super) draw_measurements: Rc<Cell<bool>>,
+    /// Strength of the visual-photo edge overlay, 0 (off) to 1. Applies in
+    /// thermal and overlay mode for files with picture-in-picture geometry.
+    pub(super) edge_opacity: Cell<f32>,
+    /// Whether to apply the automatic parallax fit (sticky across files).
+    pub(super) align_auto: Cell<bool>,
+    /// The current file's automatic fit, if it convincingly beats the
+    /// stored geometry; `None` while computing or when the stored one is kept.
+    pub(super) auto_adjust: Cell<Option<Adjust>>,
+    /// Progress of the automatic fit for the current file.
+    pub(super) align_state: Cell<AlignState>,
+    /// Cancels the running automatic fit when the file changes.
+    pub(super) align_cancel: RefCell<Option<Arc<AtomicBool>>>,
+    /// The user's extra shift of the photo, in thermal pixels (per file).
+    pub(super) manual_shift: Cell<(f64, f64)>,
     /// Working copy of the measurements: starts as the file's own, then the
     /// user can move, add and remove spots. Never written back to the file.
     pub(super) measurements: RefCell<Vec<Measurement>>,
@@ -98,6 +114,12 @@ impl AppState {
             action_export: SimpleAction::new("export", None),
             action_render: SimpleAction::new("render", None),
             draw_measurements: Rc::new(Cell::new(true)),
+            edge_opacity: Cell::new(0.0),
+            align_auto: Cell::new(true),
+            auto_adjust: Cell::new(None),
+            align_state: Cell::new(AlignState::NotStarted),
+            align_cancel: RefCell::new(None),
+            manual_shift: Cell::new((0.0, 0.0)),
             measurements: RefCell::new(Vec::new()),
             measurement_rows: RefCell::new(Vec::new()),
             dragged_spot: Cell::new(None),
@@ -236,8 +258,10 @@ impl AppState {
         let has_visual = thermogram.has_visual();
         let has_pip = thermogram.has_pip();
         let embedded_palette = thermogram.palette();
-        *self.thermogram.borrow_mut() = Some(Arc::new(thermogram));
+        let thermogram = Arc::new(thermogram);
+        *self.thermogram.borrow_mut() = Some(thermogram.clone());
         self.populate_measurements_sidebar();
+        self.reset_alignment(&thermogram);
 
         *self.active_palette.borrow_mut() = PALETTES[self.palette_idx.get()].to_vec();
         Self::update_embedded_palette(self, embedded_palette);
@@ -266,6 +290,7 @@ impl AppState {
         modes.set_sensitive(true);
         modes.toggle_by_name("visible").unwrap().set_enabled(has_visual);
         modes.toggle_by_name("overlay").unwrap().set_enabled(has_pip);
+        self.set_edges_available(has_pip);
         let active = modes.active_name();
         if (!has_visual && active.as_deref() == Some("visible"))
             || (!has_pip && active.as_deref() == Some("overlay"))
@@ -317,6 +342,10 @@ impl AppState {
         self.disable_controls();
         self.ui.canvas.placeholder.set_visible(false);
         self.populate_info_sidebar(None);
+        self.cancel_auto_alignment();
+        self.auto_adjust.set(None);
+        self.update_alignment_status();
+        self.set_edges_available(false);
         self.measurements.borrow_mut().clear();
         self.dragged_spot.set(None);
         self.populate_measurements_sidebar();
@@ -366,6 +395,7 @@ impl AppState {
         Self::connect_dir_navigation(this);
         AppState::connect_canvas(this);
         AppState::connect_palette_ui(this);
+        AppState::connect_alignment(this);
         AppState::connect_sidebar(this);
         AppState::connect_osd(this);
     }

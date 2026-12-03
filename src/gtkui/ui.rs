@@ -12,6 +12,7 @@ use gtk4::{
 };
 use libadwaita as adw;
 
+use super::alignment::AlignmentUi;
 use super::range_slider::RangeSlider;
 
 /// The header bar: the display mode toggle group and the popover/sidebar buttons.
@@ -65,6 +66,11 @@ pub(super) struct PaletteUi {
     pub(super) palette_box: gtk4::Box,
     pub(super) embedded_section: gtk4::Box,
     pub(super) embedded_swatch: RefCell<Option<Button>>,
+    /// Edge overlay opacity, 0–100 %.
+    pub(super) edge_scale: gtk4::Scale,
+    /// "Needs a file with an embedded photo" hint under the edge slider.
+    pub(super) edge_hint: Label,
+    pub(super) alignment: AlignmentUi,
     /// Standard-palette swatch buttons, keyed by their `PALETTES` index.
     pub(super) all_swatches: Rc<RefCell<Vec<(usize, Button)>>>,
 }
@@ -154,6 +160,9 @@ impl PaletteUi {
             palette_box: builder.object("palette_box").unwrap(),
             embedded_section: gtk4::Box::new(Orientation::Vertical, 8),
             embedded_swatch: RefCell::new(None),
+            edge_scale: gtk4::Scale::with_range(Orientation::Horizontal, 0.0, 100.0, 5.0),
+            edge_hint: Label::new(None),
+            alignment: AlignmentUi::new(),
             all_swatches: Rc::new(RefCell::new(Vec::new())),
         }
     }

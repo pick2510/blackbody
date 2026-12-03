@@ -12,6 +12,7 @@ use libadwaita::prelude::*;
 
 use super::app_window::AppState;
 use libblackbody::ThermogramTrait;
+use rgb::ComponentBytes;
 
 impl AppState {
     pub(super) fn show_open_dialog(this: &Rc<Self>) {
@@ -149,13 +150,20 @@ impl AppState {
             .unwrap_or_else(|| "render.png".into())
     }
 
-    /// Render with the current palette and range and write a PNG to `path`.
+    /// Write what the canvas shows (display mode, palette, range, edges and
+    /// photo alignment) as a PNG to `path`. Measurement markers are not
+    /// included; they're drawn over the image, not into it.
     fn save_render_to(&self, path: PathBuf) {
-        let Some(thermogram) = self.thermogram.borrow().clone() else { return };
-        let min = self.min_temp.get();
-        let max = self.max_temp.get();
-        let palette = self.active_palette.borrow().clone();
-        if let Err(e) = thermogram.save_render(path.clone(), min, max, &palette) {
+        let Some(job) = self.render_job() else { return };
+        let image = job.run();
+        let result = image::save_buffer(
+            &path,
+            image.buf().as_bytes(),
+            image.width() as u32,
+            image.height() as u32,
+            image::ExtendedColorType::Rgb8,
+        );
+        if let Err(e) = result {
             let p = path.to_str().unwrap_or("<invalid path>");
             self.show_error_dialog(
                 &gettext("Save failed"),
