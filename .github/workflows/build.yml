@@ -1,6 +1,7 @@
 # CI for this fork only (pick2510/blackbody). Upstream builds with
-# bitbucket-pipelines.yml; this ports its Windows and source steps to GitHub
-# Actions and adds Linux tests and a macOS app bundle. Lives only on this
+# bitbucket-pipelines.yml; this ports its Windows (moved from MINGW64 to
+# UCRT64) and source steps to GitHub Actions and adds Linux tests and a
+# macOS app bundle. Lives only on this
 # fork's main: keep .github/ out of pull requests to upstream.
 name: Build
 
@@ -67,49 +68,72 @@ jobs:
         run: cargo test --bin blackbody
 
   windows:
-    name: Windows (x86_64, cross-compiled)
+    name: Windows (x86_64)
     needs: version
-    runs-on: ubuntu-latest
-    container: registry.fedoraproject.org/fedora:43
+    runs-on: windows-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
-      # Same steps as upstream's bitbucket-pipelines.yml: GTK4/libadwaita
-      # from MSYS2 (Fedora ships no mingw libadwaita), Rust and the mingw
-      # linker from Fedora.
-      - name: Install dependencies
-        run: >
-          dnf install -y gcc meson ninja-build glib2-devel gettext pkgconf zip
-          pacman cargo rust-std-static-x86_64-pc-windows-gnu mingw64-gcc
-          mingw64-winpthreads-static
+      # Upstream's pipeline cross-compiles against MSYS2's MINGW64
+      # environment, which MSYS2 has deprecated and which no longer carries
+      # gtk4 or libadwaita. Build natively in UCRT64 instead, with MSYS2's
+      # own Rust.
+      - name: Keep LF line endings (shell scripts)
+        shell: pwsh
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
-      - name: MSYS2 sysroot
-        run: bash build-aux/windows/build-msys2-sysroot.sh /opt/msys2
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: zip
+          pacboy: >-
+            gcc:p meson:p ninja:p pkgconf:p rust:p gettext:p glib2:p
+            gtk4:p libadwaita:p adwaita-icon-theme:p librsvg:p
       - name: Build
+        # meson setup generates src/config.rs; ninja builds the gresource
+        # and translations. The exe comes straight from cargo, so its name
+        # doesn't depend on how cargo.sh copies it.
         run: |
           meson setup windows -Dbuildtype=release
-          BLACKBODY_BUILDER=windows ninja -C windows
+          ninja -C windows
+          test -f windows/target/release/blackbody.exe
       - name: Bundle runtime
-        working-directory: windows
-        # DLLs, glib helpers, pixbuf loaders, compiled schemas (incl. the
-        # app's own), icons. main.rs loads the gresource from next to the
-        # exe, which ninja left in src/.
+        # The exe and gresource (main.rs loads it from next to the exe), the
+        # DLLs they and the image loaders need, glib helpers, compiled
+        # schemas (incl. the app's own) and icons.
         run: |
-          cp /opt/msys2/mingw64/bin/*.dll src/
-          cp /opt/msys2/mingw64/bin/gdbus.exe /opt/msys2/mingw64/bin/gspawn-win64-helper*.exe src/
-          mkdir -p src/lib src/share/glib-2.0/schemas
-          cp -r /opt/msys2/mingw64/lib/gdk-pixbuf-2.0 src/lib/
-          cp ../data/eu.nimmerfort.blackbody.gschema.xml /opt/msys2/mingw64/share/glib-2.0/schemas/
-          glib-compile-schemas --targetdir=src/share/glib-2.0/schemas /opt/msys2/mingw64/share/glib-2.0/schemas
-          cp -r /opt/msys2/mingw64/share/icons src/share/icons
-          mkdir dist
-          mv src "dist/blackbody-$VERSION-windows"
+          OUT="dist/blackbody-$VERSION-windows"
+          mkdir -p "$OUT/lib" "$OUT/share/glib-2.0/schemas"
+          cp windows/target/release/blackbody.exe windows/src/blackbody.gresource "$OUT/"
+          cp -r "$MSYSTEM_PREFIX/lib/gdk-pixbuf-2.0" "$OUT/lib/"
+          # Loader paths relative to the exe's directory, as upstream ships.
+          sed -i -E 's#^"[^"]*lib[/\\]+gdk-pixbuf-2\.0#"lib/gdk-pixbuf-2.0#' \
+            "$OUT/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+          grep -E '^"' "$OUT/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+          if grep -qiE 'msys64|_temp|^"/' "$OUT/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"; then
+            echo "error: loaders.cache still has absolute paths" >&2
+            exit 1
+          fi
+          for f in "$OUT/blackbody.exe" "$OUT"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll \
+              "$MSYSTEM_PREFIX/bin/gdbus.exe"; do
+            ldd "$f" | awk -v p="$MSYSTEM_PREFIX/" 'index($3, p) == 1 { print $3 }'
+          done | sort -u | xargs -r cp -t "$OUT/"
+          cp "$MSYSTEM_PREFIX/bin/gdbus.exe" "$MSYSTEM_PREFIX"/bin/gspawn-win64-helper*.exe "$OUT/"
+          cp data/eu.nimmerfort.blackbody.gschema.xml "$MSYSTEM_PREFIX/share/glib-2.0/schemas/"
+          glib-compile-schemas --targetdir="$OUT/share/glib-2.0/schemas" "$MSYSTEM_PREFIX/share/glib-2.0/schemas"
+          mkdir -p "$OUT/share/icons"
+          cp -r "$MSYSTEM_PREFIX/share/icons/Adwaita" "$MSYSTEM_PREFIX/share/icons/hicolor" "$OUT/share/icons/"
+          ls "$OUT"
           cd dist
           zip -qr "blackbody-$VERSION-windows.zip" "blackbody-$VERSION-windows"
       - uses: actions/upload-artifact@v4
         with:
           name: blackbody-windows
-          path: windows/dist/*.zip
+          path: dist/*.zip
           if-no-files-found: error
 
   macos:
