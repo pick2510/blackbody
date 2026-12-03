@@ -222,11 +222,10 @@ impl AppState {
     fn view_map(&self) -> Option<ViewMap> {
         let surface = self.current_surface()?;
         let placement = self.surface_placement.get()?;
-        let shape = self.thermogram.borrow().as_ref()?.thermal_shape();
         let image = &self.ui.canvas.image;
         let frame = (surface.width() as f64, surface.height() as f64);
         let widget = (image.width() as f64, image.height() as f64);
-        Some(ViewMap::new(placement, frame, widget, shape))
+        Some(ViewMap::new(placement, frame, widget))
     }
 
     /// Index of the spot whose crosshair is under the image-widget position
@@ -242,7 +241,9 @@ impl AppState {
             .iter()
             .enumerate()
             .filter_map(|(i, m)| match m {
-                Measurement::Spot { x: sx, y: sy, .. } => {
+                // Spots outside the shown thermal area aren't drawn, so
+                // they can't be grabbed either.
+                Measurement::Spot { x: sx, y: sy, .. } if map.contains(*sx, *sy) => {
                     let (cx, cy) = map.centre(*sx, *sy);
                     Some((i, (cx - x).hypot(cy - y)))
                 }
@@ -256,8 +257,9 @@ impl AppState {
     /// Move spot `idx` to the thermal pixel under the image-widget position
     /// (x, y), clamped to the image so a drag past the edge pins it there.
     fn move_spot(&self, idx: usize, x: f64, y: f64) {
-        let Some(map) = self.view_map() else { return };
-        let (nx, ny) = map.pixel_at_clamped(x, y);
+        let Some((nx, ny)) = self.view_map().and_then(|map| map.pixel_at_clamped(x, y)) else {
+            return;
+        };
         {
             let mut ms = self.measurements.borrow_mut();
             let Some(Measurement::Spot { x: sx, y: sy, .. }) = ms.get_mut(idx) else { return };
@@ -591,32 +593,41 @@ pub(super) struct Placement {
     oy: f64,
     sx: f64,
     sy: f64,
+    /// The part of the thermal image the frame actually shows, in thermal
+    /// coordinates: [left, top, right, bottom].
+    visible: [f64; 4],
 }
 
 impl Placement {
     /// The whole thermal image stretched over a `width`×`height` frame (the
     /// thermal render, possibly upscaled for the edge overlay).
     fn stretched(thermal_shape: [usize; 2], width: usize, height: usize) -> Placement {
+        let (tw, th) = (thermal_shape[1] as f64, thermal_shape[0] as f64);
         Placement {
             ox: 0.0,
             oy: 0.0,
-            sx: width as f64 / thermal_shape[1] as f64,
-            sy: height as f64 / thermal_shape[0] as f64,
+            sx: width as f64 / tw,
+            sy: height as f64 / th,
+            visible: [0.0, 0.0, tw, th],
         }
     }
 
-    /// The thermal image as `pip::composite` places it on the photo: the
-    /// source rectangle scaled onto the destination.
-    fn of_geometry(geometry: &PipGeometry) -> Placement {
+    /// The thermal image as `pip::composite` places it on a `width`×`height`
+    /// photo: the source rectangle scaled onto the destination. Only the
+    /// source is shown, and only where the destination lies on the photo.
+    fn of_geometry(geometry: &PipGeometry, width: usize, height: usize) -> Placement {
         let (src, dst) = (geometry.source, geometry.destination);
         let sx = f64::from(dst.width) / f64::from(src.width);
         let sy = f64::from(dst.height) / f64::from(src.height);
-        Placement {
-            ox: dst.x as f64 - src.x as f64 * sx,
-            oy: dst.y as f64 - src.y as f64 * sy,
-            sx,
-            sy,
-        }
+        let ox = dst.x as f64 - src.x as f64 * sx;
+        let oy = dst.y as f64 - src.y as f64 * sy;
+        let visible = [
+            (src.x as f64).max(-ox / sx),
+            (src.y as f64).max(-oy / sy),
+            (src.x as f64 + f64::from(src.width)).min((width as f64 - ox) / sx),
+            (src.y as f64 + f64::from(src.height)).min((height as f64 - oy) / sy),
+        ];
+        Placement { ox, oy, sx, sy, visible }
     }
 }
 
@@ -662,7 +673,8 @@ fn render_for_mode(
         let Some(composite) = libblackbody::pip::composite(&visual, &render, &geometry) else {
             return stretched(render);
         };
-        let placement = Some(Placement::of_geometry(&geometry));
+        let placement =
+            Some(Placement::of_geometry(&geometry, composite.width(), composite.height()));
         if mode.edge_opacity <= 0.0 {
             return (composite, placement);
         }
@@ -702,29 +714,21 @@ struct ViewMap {
     oy: f64,
     sx: f64,
     sy: f64,
-    /// Thermal image size, for hit tests and clamping.
-    width: u32,
-    height: u32,
+    /// The thermal area the frame shows, [left, top, right, bottom].
+    visible: [f64; 4],
 }
 
 impl ViewMap {
     /// For a frame of size `frame` fitted into a widget of size `widget`,
-    /// with the thermal image (`thermal_shape`, [height, width]) at
-    /// `placement` in the frame.
-    fn new(
-        placement: Placement,
-        frame: (f64, f64),
-        widget: (f64, f64),
-        thermal_shape: [usize; 2],
-    ) -> ViewMap {
+    /// with the thermal image at `placement` in the frame.
+    fn new(placement: Placement, frame: (f64, f64), widget: (f64, f64)) -> ViewMap {
         let (scale, off_x, off_y) = fit_transform(frame.0, frame.1, widget.0, widget.1);
         ViewMap {
             ox: off_x + placement.ox * scale,
             oy: off_y + placement.oy * scale,
             sx: placement.sx * scale,
             sy: placement.sy * scale,
-            width: thermal_shape[1] as u32,
-            height: thermal_shape[0] as u32,
+            visible: placement.visible,
         }
     }
 
@@ -743,43 +747,91 @@ impl ViewMap {
         (self.sx + self.sy) / 2.0
     }
 
-    /// Thermal coordinate under a drawing-area position (unclamped).
+    /// Thermal coordinate under a drawing-area position (unbounded).
     fn thermal(&self, x: f64, y: f64) -> (f64, f64) {
         ((x - self.ox) / self.sx, (y - self.oy) / self.sy)
     }
 
-    /// The thermal pixel under a drawing-area position, or `None` outside
-    /// the thermal image (letterbox margins, or the photo around the inset).
+    /// The whole thermal pixels shown: [first column, first row, end
+    /// column, end row] (ends exclusive).
+    fn pixel_bounds(&self) -> [f64; 4] {
+        let [l, t, r, b] = self.visible;
+        [l.ceil(), t.ceil(), r.floor(), b.floor()]
+    }
+
+    /// Whether thermal pixel (x, y) is shown.
+    fn contains(&self, x: u32, y: u32) -> bool {
+        let [l, t, r, b] = self.pixel_bounds();
+        let (x, y) = (f64::from(x), f64::from(y));
+        x >= l && y >= t && x < r && y < b
+    }
+
+    /// The thermal pixel under a drawing-area position, or `None` where no
+    /// thermal data is shown (letterbox margins, the photo around the
+    /// composite's inset).
     fn pixel_at(&self, x: f64, y: f64) -> Option<(u32, u32)> {
         let (tx, ty) = self.thermal(x, y);
         // Compare as floats: a negative value cast to an integer saturates
         // to 0 and would map the margins onto row/column 0.
-        let inside =
-            tx >= 0.0 && ty >= 0.0 && tx < f64::from(self.width) && ty < f64::from(self.height);
+        let [l, t, r, b] = self.pixel_bounds();
+        let inside = tx >= l && ty >= t && tx < r && ty < b;
         inside.then_some((tx as u32, ty as u32))
     }
 
-    /// Like `pixel_at`, but positions outside clamp to the nearest edge
-    /// pixel, so a drag past the edge pins the spot there.
-    fn pixel_at_clamped(&self, x: f64, y: f64) -> (u32, u32) {
+    /// Like `pixel_at`, but positions outside clamp to the nearest shown
+    /// pixel, so a drag past the edge pins the spot there. `None` only if
+    /// no whole pixel is shown.
+    fn pixel_at_clamped(&self, x: f64, y: f64) -> Option<(u32, u32)> {
+        let [l, t, r, b] = self.pixel_bounds();
+        if r <= l || b <= t {
+            return None;
+        }
         let (tx, ty) = self.thermal(x, y);
-        let clamp = |v: f64, n: u32| v.floor().clamp(0.0, f64::from(n.max(1) - 1)) as u32;
-        (clamp(tx, self.width), clamp(ty, self.height))
+        // NaN (zero-size widget) clamps to NaN; fall back to the first pixel.
+        let clamp = |v: f64, lo: f64, hi: f64| {
+            let v = v.floor().clamp(lo, hi - 1.0);
+            if v.is_nan() { lo as u32 } else { v as u32 }
+        };
+        Some((clamp(tx, l, r), clamp(ty, t, b)))
     }
 }
 
-/// Trace all measurement shapes into one path, then stroke it twice: a dark
-/// casing under a white core keeps markers visible on any palette.
-fn draw_measurement_overlay(ctx: &cairo::Context, measurements: &[Measurement], map: &ViewMap) {
-    for m in measurements {
-        trace_measurement(ctx, m, map);
-    }
+/// Stroke the current path with a dark casing under a white core, which
+/// keeps markers visible on any palette.
+fn stroke_cased(ctx: &cairo::Context) {
     ctx.set_source_rgba(0.0, 0.0, 0.0, 0.8);
     ctx.set_line_width(3.0);
     let _ = ctx.stroke_preserve();
     ctx.set_source_rgb(1.0, 1.0, 1.0);
     ctx.set_line_width(1.5);
     let _ = ctx.stroke();
+}
+
+/// Draw the measurements where the frame shows thermal data: shapes are
+/// clipped to that area, and spots outside it are left out entirely.
+fn draw_measurement_overlay(ctx: &cairo::Context, measurements: &[Measurement], map: &ViewMap) {
+    let is_point =
+        |m: &Measurement| matches!(m, Measurement::Spot { .. } | Measurement::Endpoint { .. });
+    let _ = ctx.save();
+    let [l, t, r, b] = map.visible;
+    let ((x0, y0), (x1, y1)) = (map.point(l, t), map.point(r, b));
+    ctx.rectangle(x0, y0, x1 - x0, y1 - y0);
+    ctx.clip();
+    for m in measurements.iter().filter(|m| !is_point(m)) {
+        trace_measurement(ctx, m, map);
+    }
+    stroke_cased(ctx);
+    let _ = ctx.restore();
+
+    // Crosshairs unclipped, so a spot at the edge keeps its full arms.
+    for m in measurements.iter().filter(|m| is_point(m)) {
+        if let Measurement::Spot { x, y, .. } | Measurement::Endpoint { x, y, .. } = m
+            && map.contains(*x, *y)
+        {
+            trace_measurement(ctx, m, map);
+        }
+    }
+    stroke_cased(ctx);
 }
 
 /// Add one measurement's outline to the current path. Coordinates are
@@ -858,6 +910,9 @@ fn draw_spot_labels(
     let gap = spot_arm(map.scale()) + 4.0;
     for m in measurements {
         let Measurement::Spot { label, x, y } = m else { continue };
+        if !map.contains(*x, *y) {
+            continue;
+        }
         let Some(stats) = m.measurement_stats(thermogram.thermal()) else { continue };
         let value = unit.format(stats.avg);
         let lines: Vec<&str> =
@@ -988,7 +1043,7 @@ mod tests {
     /// painted 200×100 at y-offset 50.
     fn thermal_map() -> ViewMap {
         let placement = Placement::stretched([50, 100], 100, 50);
-        ViewMap::new(placement, (100.0, 50.0), (200.0, 200.0), [50, 100])
+        ViewMap::new(placement, (100.0, 50.0), (200.0, 200.0))
     }
 
     #[test]
@@ -1006,44 +1061,69 @@ mod tests {
     #[test]
     fn clamped_mapping_pins_to_edges() {
         let map = thermal_map();
-        assert_eq!(map.pixel_at_clamped(20.0, 60.0), (10, 5));
-        assert_eq!(map.pixel_at_clamped(-30.0, 0.0), (0, 0));
-        assert_eq!(map.pixel_at_clamped(500.0, 500.0), (99, 49));
+        assert_eq!(map.pixel_at_clamped(20.0, 60.0), Some((10, 5)));
+        assert_eq!(map.pixel_at_clamped(-30.0, 0.0), Some((0, 0)));
+        assert_eq!(map.pixel_at_clamped(500.0, 500.0), Some((99, 49)));
+        assert_eq!(map.pixel_at_clamped(f64::NAN, f64::NAN), Some((0, 0)));
     }
 
     /// An edge-overlay render upscaled 4× maps exactly like the plain one.
     #[test]
     fn upscaled_render_maps_like_plain() {
         let upscaled = Placement::stretched([50, 100], 400, 200);
-        let map = ViewMap::new(upscaled, (400.0, 200.0), (200.0, 200.0), [50, 100]);
+        let map = ViewMap::new(upscaled, (400.0, 200.0), (200.0, 200.0));
         assert_eq!(map, thermal_map());
     }
 
-    /// Composite: the thermal crop (10, 5) 40×20 drawn at (100, 50) 160×80
-    /// on a 400×200 photo, shown 1:1. Thermal pixel (10, 5) is the inset's
-    /// corner; pixels left of the crop land on the photo.
-    #[test]
-    fn composite_maps_through_the_geometry() {
+    /// Composite: thermal crop (10, 5) 40×20 drawn at (100, 50) 160×80 on a
+    /// 400×200 photo, shown 1:1.
+    fn composite_map(dst_x: i64) -> ViewMap {
         let geometry = PipGeometry {
             source: PipRect { x: 10, y: 5, width: 40, height: 20 },
-            destination: PipRect { x: 100, y: 50, width: 160, height: 80 },
+            destination: PipRect { x: dst_x, y: 50, width: 160, height: 80 },
         };
-        let placement = Placement::of_geometry(&geometry);
-        let map = ViewMap::new(placement, (400.0, 200.0), (400.0, 200.0), [50, 100]);
+        let placement = Placement::of_geometry(&geometry, 400, 200);
+        ViewMap::new(placement, (400.0, 200.0), (400.0, 200.0))
+    }
+
+    #[test]
+    fn composite_maps_through_the_geometry() {
+        let map = composite_map(100);
         assert_eq!(map.point(10.0, 5.0), (100.0, 50.0));
         assert_eq!(map.pixel_at(101.0, 51.0), Some((10, 5)));
         assert_eq!(map.pixel_at(259.0, 129.0), Some((49, 24)));
-        assert_eq!(map.pixel_at(98.0, 51.0), Some((9, 5)));
-        // Beyond the thermal image entirely (thermal x < 0).
-        assert_eq!(map.pixel_at(50.0, 51.0), None);
+    }
+
+    /// Thermal pixels the composite crops away are not shown: no tooltip,
+    /// no new spot, no marker there, and drags stop at the inset's edge.
+    #[test]
+    fn composite_only_covers_the_inset() {
+        let map = composite_map(100);
+        assert_eq!(map.pixel_at(98.0, 51.0), None); // thermal x 9, cropped
+        assert_eq!(map.pixel_at(261.0, 51.0), None); // thermal x 50, cropped
+        assert!(map.contains(10, 5) && !map.contains(9, 5) && !map.contains(10, 25));
+        assert_eq!(map.pixel_at_clamped(0.0, 0.0), Some((10, 5)));
+        assert_eq!(map.pixel_at_clamped(399.0, 199.0), Some((49, 24)));
+    }
+
+    /// An inset hanging off the photo's left edge is shown only up to it.
+    #[test]
+    fn composite_clips_to_the_photo() {
+        // Destination starts at x = -20: thermal x 10..15 lie off the photo.
+        let map = composite_map(-20);
+        assert_eq!(map.pixel_at(1.0, 51.0), Some((15, 5)));
+        assert!(!map.contains(14, 5));
+        assert_eq!(map.pixel_at_clamped(-50.0, 51.0), Some((15, 5)));
     }
 
     /// Spots follow the same placement as the rendered composite.
     #[test]
     fn composite_render_reports_its_placement() {
         let (t, job) = e5_job(false, true);
-        let (_, placement) = job.run_placed();
-        assert_eq!(placement, Some(Placement::of_geometry(&t.pip_geometry().unwrap())));
+        let (frame, placement) = job.run_placed();
+        let geometry = t.pip_geometry().unwrap();
+        let expected = Placement::of_geometry(&geometry, frame.width(), frame.height());
+        assert_eq!(placement, Some(expected));
         let (_, placement) = e5_job(false, false).1.run_placed();
         assert_eq!(placement, None);
     }

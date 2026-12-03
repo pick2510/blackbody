@@ -276,6 +276,11 @@ impl AppState {
         self.update_controls(has_visual, has_pip);
         self.remember_directory(path);
         self.show_osd();
+        // The previous file's frame stays on screen until the new one is
+        // rendered, but its placement must not be applied to this file's
+        // spots: drop it (and any frame not yet picked up) until then.
+        *self.image_bgra.lock().unwrap() = None;
+        self.surface_placement.set(None);
         self.draw_render_threaded();
         self.ui.palette.color_bar.queue_draw();
     }
