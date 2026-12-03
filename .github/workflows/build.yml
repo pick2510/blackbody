@@ -1,0 +1,195 @@
+# CI for this fork only (pick2510/blackbody). Upstream builds with
+# bitbucket-pipelines.yml; this ports its Windows and source steps to GitHub
+# Actions and adds Linux tests and a macOS app bundle. Lives only on this
+# fork's main: keep .github/ out of pull requests to upstream.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['release-*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/release-* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/release-}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+  linux:
+    name: Linux (build and test)
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:43
+    steps:
+      - name: Install dependencies
+        run: >
+          dnf install -y gcc meson ninja-build gettext glib2-devel pkgconf
+          gtk4-devel libadwaita-devel bzip2-devel cargo rust rustfmt clippy
+          desktop-file-utils appstream
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          meson setup _build -Dbuildtype=release
+          ninja -C _build
+      - name: Meson tests (desktop, metainfo, schema)
+        run: meson test -C _build --print-errorlogs
+      - name: Format
+        run: cargo fmt -p blackbody --check
+      - name: Clippy
+        env:
+          CARGO_TARGET_DIR: _build/target
+        run: cargo clippy --bin blackbody --all-targets
+      - name: Tests
+        env:
+          CARGO_TARGET_DIR: _build/target
+        # libblackbody's own suite needs sample files that aren't in the
+        # repository, so only the app's tests run here.
+        run: cargo test --bin blackbody
+
+  windows:
+    name: Windows (x86_64, cross-compiled)
+    needs: version
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:43
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      # Same steps as upstream's bitbucket-pipelines.yml: GTK4/libadwaita
+      # from MSYS2 (Fedora ships no mingw libadwaita), Rust and the mingw
+      # linker from Fedora.
+      - name: Install dependencies
+        run: >
+          dnf install -y gcc meson ninja-build glib2-devel gettext pkgconf zip
+          pacman cargo rust-std-static-x86_64-pc-windows-gnu mingw64-gcc
+          mingw64-winpthreads-static
+      - uses: actions/checkout@v4
+      - name: MSYS2 sysroot
+        run: bash build-aux/windows/build-msys2-sysroot.sh /opt/msys2
+      - name: Build
+        run: |
+          meson setup windows -Dbuildtype=release
+          BLACKBODY_BUILDER=windows ninja -C windows
+      - name: Bundle runtime
+        working-directory: windows
+        # DLLs, glib helpers, pixbuf loaders, compiled schemas (incl. the
+        # app's own), icons. main.rs loads the gresource from next to the
+        # exe, which ninja left in src/.
+        run: |
+          cp /opt/msys2/mingw64/bin/*.dll src/
+          cp /opt/msys2/mingw64/bin/gdbus.exe /opt/msys2/mingw64/bin/gspawn-win64-helper*.exe src/
+          mkdir -p src/lib src/share/glib-2.0/schemas
+          cp -r /opt/msys2/mingw64/lib/gdk-pixbuf-2.0 src/lib/
+          cp ../data/eu.nimmerfort.blackbody.gschema.xml /opt/msys2/mingw64/share/glib-2.0/schemas/
+          glib-compile-schemas --targetdir=src/share/glib-2.0/schemas /opt/msys2/mingw64/share/glib-2.0/schemas
+          cp -r /opt/msys2/mingw64/share/icons src/share/icons
+          mkdir dist
+          mv src "dist/blackbody-$VERSION-windows"
+          cd dist
+          zip -qr "blackbody-$VERSION-windows.zip" "blackbody-$VERSION-windows"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blackbody-windows
+          path: windows/dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS (Apple Silicon)
+    needs: version
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          # The image's pkg-config@0.29.2 owns bin/pkg-config too; unlink it
+          # so pkgconf can link.
+          brew unlink pkg-config@0.29.2 2>/dev/null || true
+          brew install meson ninja pkgconf gettext gtk4 libadwaita \
+            adwaita-icon-theme hicolor-icon-theme librsvg dylibbundler
+          # gettext-sys has no system mode on macOS; point it at Homebrew's.
+          echo "GETTEXT_DIR=$(brew --prefix gettext)" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          meson setup _build -Dbuildtype=release
+          ninja -C _build
+      - name: Tests
+        env:
+          CARGO_TARGET_DIR: _build/target
+        run: cargo test --bin blackbody
+      - name: App bundle
+        # dylibbundler loops forever if it can't find a library: fail instead.
+        timeout-minutes: 15
+        run: bash .github/scripts/macos-bundle.sh _build "dist/Blackbody.app" "$VERSION"
+      - name: Zip
+        working-directory: dist
+        # ditto keeps the bundle's symlinks and signature intact.
+        run: ditto -c -k --keepParent Blackbody.app "blackbody-$VERSION-macos-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blackbody-macos
+          path: dist/*.zip
+          if-no-files-found: error
+
+  source:
+    name: Source tarball
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Archive
+        # Fork-only CI config is left out of the tarball.
+        run: |
+          mkdir dist
+          git archive --prefix="blackbody-$VERSION/" HEAD -- . ':(exclude).github' \
+            | bzip2 > "dist/blackbody-$VERSION-source.tar.bz2"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blackbody-source
+          path: dist/*.tar.bz2
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/release-')
+    needs: [version, linux, windows, macos, source]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/*
+          --repo "$GITHUB_REPOSITORY" --title "Blackbody $VERSION"
+          --notes "Built from $GITHUB_SHA. The macOS build is not notarized: after
+          unzipping, run \`xattr -dr com.apple.quarantine Blackbody.app\`
+          before opening it."
