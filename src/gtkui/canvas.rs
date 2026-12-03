@@ -22,6 +22,7 @@ use super::app_window::AppState;
 use crate::domain::align::Adjust;
 use crate::domain::edges;
 use crate::domain::units::TempUnit;
+use libblackbody::pip::PipGeometry;
 use libblackbody::{Measurement, Thermogram, ThermogramTrait};
 
 impl AppState {
@@ -41,12 +42,13 @@ impl AppState {
     /// slot at most once per frame; the returned clone is a refcount bump,
     /// not a pixel copy.
     pub(super) fn current_surface(&self) -> Option<cairo::ImageSurface> {
-        if let Some((bgra, w, h)) = self.image_bgra.lock().unwrap().take() {
+        if let Some((bgra, w, h, placement)) = self.image_bgra.lock().unwrap().take() {
             let stride = w * 4;
             if let Ok(surface) =
                 cairo::ImageSurface::create_for_data(bgra, cairo::Format::Rgb24, w, h, stride)
             {
                 *self.image_surface.borrow_mut() = Some(surface);
+                self.surface_placement.set(placement);
             }
         }
         self.image_surface.borrow().clone()
@@ -67,6 +69,7 @@ impl AppState {
         self.render_generation.fetch_add(1, Ordering::Relaxed);
         *self.image_bgra.lock().unwrap() = None;
         *self.image_surface.borrow_mut() = None;
+        self.surface_placement.set(None);
         self.ui.canvas.image.queue_draw();
     }
 
@@ -86,14 +89,14 @@ impl AppState {
             if generation.load(Ordering::Relaxed) != my_gen {
                 return; // superseded while queued; skip the expensive render
             }
-            let image = job.run();
+            let (image, placement) = job.run_placed();
             let (w, h) = (image.width() as i32, image.height() as i32);
             let bgra = rgb_to_bgra(image);
             MainContext::default().invoke(move || {
                 if generation.load(Ordering::Relaxed) != my_gen {
                     return; // a newer render already published
                 }
-                *surface_arc.lock().unwrap() = Some((bgra, w, h));
+                *surface_arc.lock().unwrap() = Some((bgra, w, h, placement));
                 if let Some(img) = img_ref.upgrade() {
                     img.queue_draw();
                 }
@@ -128,28 +131,19 @@ impl AppState {
     }
 
     fn query_tooltip(&self, x: i32, y: i32, tooltip: &Tooltip) -> bool {
-        // Temperature readout only makes sense on the thermal render: the
-        // visual and PiP images have different dimensions and geometry.
-        if !self.is_thermal_mode() {
+        // Temperatures exist only where thermal data is shown: the thermal
+        // render, or the thermal part of the composite.
+        if !self.shows_thermal() {
             return false;
         }
+        let Some((ix, iy)) = self.view_map().and_then(|map| map.pixel_at(x as f64, y as f64))
+        else {
+            return false;
+        };
         let thermogram = self.thermogram.borrow();
         let Some(thermogram) = thermogram.as_ref() else { return false };
 
-        let shape = thermogram.thermal_shape(); // [height, width]
-        let image = &self.ui.canvas.image;
-        let Some((ix, iy)) = widget_to_image(
-            x as f64,
-            y as f64,
-            shape[1],
-            shape[0],
-            image.width() as f64,
-            image.height() as f64,
-        ) else {
-            return false;
-        };
-
-        let temp = thermogram.thermal()[(ix, iy)];
+        let temp = thermogram.thermal()[(ix as usize, iy as usize)];
         tooltip.set_text(Some(&self.temp_unit.get().format(temp)));
         true
     }
@@ -199,29 +193,40 @@ impl AppState {
         let _ = ctx.paint();
         let _ = ctx.restore();
 
-        // ponytail: measurement coords are thermal pixels, which map onto the
-        // thermal render only; add the PiP transform if overlays are wanted there.
         if !self.spots_interactive() {
             return;
         }
+        let Some(map) = self.view_map() else { return };
         let thermogram = self.thermogram.borrow();
         let Some(thermogram) = thermogram.as_ref() else { return };
-        // The render may be upscaled (edge overlay), so map from thermal
-        // pixels rather than from the surface's own pixels.
-        let shape = thermogram.thermal_shape();
-        let (scale, off_x, off_y) =
-            fit_transform(shape[1] as f64, shape[0] as f64, width as f64, height as f64);
         let measurements = self.measurements.borrow();
-        draw_measurement_overlay(ctx, &measurements, scale, off_x, off_y);
+        draw_measurement_overlay(ctx, &measurements, &map);
         let size = (width as f64, height as f64);
-        let transform = (scale, off_x, off_y);
-        draw_spot_labels(ctx, thermogram, &measurements, self.temp_unit.get(), transform, size);
+        draw_spot_labels(ctx, thermogram, &measurements, self.temp_unit.get(), &map, size);
     }
 
-    /// Measurements are drawn, and spots can be dragged, only on the thermal
-    /// render with the overlay switched on.
+    /// Whether the current mode shows thermal data that spots can sit on:
+    /// the thermal render or the photo composite.
+    fn shows_thermal(&self) -> bool {
+        self.is_thermal_mode() || self.is_overlay_mode()
+    }
+
+    /// Measurements are drawn, and spots can be dragged, on the thermal
+    /// render and the composite, with the overlay switched on.
     fn spots_interactive(&self) -> bool {
-        self.draw_measurements.get() && self.is_thermal_mode()
+        self.draw_measurements.get() && self.shows_thermal()
+    }
+
+    /// Thermal pixels ↔ drawing-area positions for the frame on screen;
+    /// `None` without a frame or when it holds no thermal data.
+    fn view_map(&self) -> Option<ViewMap> {
+        let surface = self.current_surface()?;
+        let placement = self.surface_placement.get()?;
+        let shape = self.thermogram.borrow().as_ref()?.thermal_shape();
+        let image = &self.ui.canvas.image;
+        let frame = (surface.width() as f64, surface.height() as f64);
+        let widget = (image.width() as f64, image.height() as f64);
+        Some(ViewMap::new(placement, frame, widget, shape))
     }
 
     /// Index of the spot whose crosshair is under the image-widget position
@@ -230,24 +235,15 @@ impl AppState {
         if !self.spots_interactive() {
             return None;
         }
-        let thermogram = self.thermogram.borrow();
-        let shape = thermogram.as_ref()?.thermal_shape(); // [height, width]
-        let image = &self.ui.canvas.image;
-        let (scale, off_x, off_y) = fit_transform(
-            shape[1] as f64,
-            shape[0] as f64,
-            image.width() as f64,
-            image.height() as f64,
-        );
-        let radius = spot_arm(scale) + 4.0;
+        let map = self.view_map()?;
+        let radius = spot_arm(map.scale()) + 4.0;
         self.measurements
             .borrow()
             .iter()
             .enumerate()
             .filter_map(|(i, m)| match m {
                 Measurement::Spot { x: sx, y: sy, .. } => {
-                    let cx = off_x + (*sx as f64 + 0.5) * scale;
-                    let cy = off_y + (*sy as f64 + 0.5) * scale;
+                    let (cx, cy) = map.centre(*sx, *sy);
                     Some((i, (cx - x).hypot(cy - y)))
                 }
                 _ => None,
@@ -260,30 +256,18 @@ impl AppState {
     /// Move spot `idx` to the thermal pixel under the image-widget position
     /// (x, y), clamped to the image so a drag past the edge pins it there.
     fn move_spot(&self, idx: usize, x: f64, y: f64) {
-        let shape = {
-            let thermogram = self.thermogram.borrow();
-            let Some(t) = thermogram.as_ref() else { return };
-            t.thermal_shape()
-        };
-        let image = &self.ui.canvas.image;
-        let (nx, ny) = widget_to_image_clamped(
-            x,
-            y,
-            shape[1],
-            shape[0],
-            image.width() as f64,
-            image.height() as f64,
-        );
+        let Some(map) = self.view_map() else { return };
+        let (nx, ny) = map.pixel_at_clamped(x, y);
         {
             let mut ms = self.measurements.borrow_mut();
             let Some(Measurement::Spot { x: sx, y: sy, .. }) = ms.get_mut(idx) else { return };
-            if (*sx, *sy) == (nx as u32, ny as u32) {
+            if (*sx, *sy) == (nx, ny) {
                 return;
             }
-            (*sx, *sy) = (nx as u32, ny as u32);
+            (*sx, *sy) = (nx, ny);
         }
         self.update_measurement_row(idx);
-        image.queue_draw();
+        self.ui.canvas.image.queue_draw();
     }
 
     /// A point in scrolled-window coordinates, in image-widget coordinates.
@@ -417,23 +401,17 @@ impl AppState {
         this.ui.canvas.image.add_controller(motion);
     }
 
-    /// Double-clicking the thermal image adds a spot under the pointer.
+    /// Double-clicking the thermal image (or its part of the composite)
+    /// adds a spot under the pointer.
     fn connect_add_spot_click(this: &Rc<Self>) {
         let click = gtk4::GestureClick::new();
         let that = this.clone();
         click.connect_pressed(move |_, n_press, x, y| {
-            if n_press != 2 || !that.is_thermal_mode() || that.spot_at(x, y).is_some() {
+            if n_press != 2 || !that.shows_thermal() || that.spot_at(x, y).is_some() {
                 return;
             }
-            let shape = {
-                let thermogram = that.thermogram.borrow();
-                let Some(t) = thermogram.as_ref() else { return };
-                t.thermal_shape()
-            };
-            let image = &that.ui.canvas.image;
-            let (w, h) = (image.width() as f64, image.height() as f64);
-            if let Some((ix, iy)) = widget_to_image(x, y, shape[1], shape[0], w, h) {
-                that.add_spot(ix as u32, iy as u32);
+            if let Some((ix, iy)) = that.view_map().and_then(|map| map.pixel_at(x, y)) {
+                that.add_spot(ix, iy);
                 that.hover_spot.set(true);
                 that.apply_cursor();
             }
@@ -595,7 +573,50 @@ pub(super) struct RenderJob {
 
 impl RenderJob {
     pub(super) fn run(&self) -> ImgVec<RGB8> {
+        self.run_placed().0
+    }
+
+    /// The frame, plus where the thermal image lies in it (`None` when the
+    /// frame is the photo alone).
+    pub(super) fn run_placed(&self) -> (ImgVec<RGB8>, Option<Placement>) {
         render_for_mode(&self.thermogram, self.min, self.max, &self.palette, self.mode)
+    }
+}
+
+/// Where the thermal image lies in a rendered frame: thermal coordinate x
+/// lands at frame x = `ox + x * sx`, likewise for y.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Placement {
+    ox: f64,
+    oy: f64,
+    sx: f64,
+    sy: f64,
+}
+
+impl Placement {
+    /// The whole thermal image stretched over a `width`×`height` frame (the
+    /// thermal render, possibly upscaled for the edge overlay).
+    fn stretched(thermal_shape: [usize; 2], width: usize, height: usize) -> Placement {
+        Placement {
+            ox: 0.0,
+            oy: 0.0,
+            sx: width as f64 / thermal_shape[1] as f64,
+            sy: height as f64 / thermal_shape[0] as f64,
+        }
+    }
+
+    /// The thermal image as `pip::composite` places it on the photo: the
+    /// source rectangle scaled onto the destination.
+    fn of_geometry(geometry: &PipGeometry) -> Placement {
+        let (src, dst) = (geometry.source, geometry.destination);
+        let sx = f64::from(dst.width) / f64::from(src.width);
+        let sy = f64::from(dst.height) / f64::from(src.height);
+        Placement {
+            ox: dst.x as f64 - src.x as f64 * sx,
+            oy: dst.y as f64 - src.y as f64 * sy,
+            sx,
+            sy,
+        }
     }
 }
 
@@ -620,7 +641,12 @@ fn render_for_mode(
     max: ThermodynamicTemperature,
     palette: &[[f32; 3]],
     mode: RenderMode,
-) -> ImgVec<RGB8> {
+) -> (ImgVec<RGB8>, Option<Placement>) {
+    let shape = thermogram.thermal_shape();
+    let stretched = |image: ImgVec<RGB8>| {
+        let placement = Placement::stretched(shape, image.width(), image.height());
+        (image, Some(placement))
+    };
     let geometry = || Some(mode.adjust.apply(&thermogram.pip_geometry()?));
     let edge_source = || {
         if mode.edge_opacity <= 0.0 {
@@ -631,27 +657,32 @@ fn render_for_mode(
     if mode.pip {
         let render = thermogram.render(min, max, palette);
         let (Some(geometry), Some(visual)) = (geometry(), thermogram.visual()) else {
-            return render;
+            return stretched(render);
         };
         let Some(composite) = libblackbody::pip::composite(&visual, &render, &geometry) else {
-            return render;
+            return stretched(render);
         };
+        let placement = Some(Placement::of_geometry(&geometry));
         if mode.edge_opacity <= 0.0 {
-            return composite;
+            return (composite, placement);
         }
-        edges::overlay_with_edges(&composite, &visual, &geometry, mode.edge_opacity)
-            .unwrap_or(composite)
+        let image = edges::overlay_with_edges(&composite, &visual, &geometry, mode.edge_opacity)
+            .unwrap_or(composite);
+        (image, placement)
     } else if !mode.thermal {
-        thermogram.visual().unwrap_or_else(|| thermogram.render(min, max, palette))
+        match thermogram.visual() {
+            Some(visual) => (visual, None),
+            None => stretched(thermogram.render(min, max, palette)),
+        }
     } else {
         let render = thermogram.render(min, max, palette);
-        match edge_source() {
+        stretched(match edge_source() {
             Some((geometry, visual)) => {
                 edges::thermal_with_edges(&render, &visual, &geometry, mode.edge_opacity)
                     .unwrap_or(render)
             }
             None => render,
-        }
+        })
     }
 }
 
@@ -663,17 +694,85 @@ fn rgb_to_bgra(image: ImgVec<RGB8>) -> Vec<u8> {
     bgra
 }
 
+/// Thermal pixel coordinates ↔ drawing-area positions for the frame on
+/// screen, whichever mode drew it: thermal x lands at `ox + x * sx`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewMap {
+    ox: f64,
+    oy: f64,
+    sx: f64,
+    sy: f64,
+    /// Thermal image size, for hit tests and clamping.
+    width: u32,
+    height: u32,
+}
+
+impl ViewMap {
+    /// For a frame of size `frame` fitted into a widget of size `widget`,
+    /// with the thermal image (`thermal_shape`, [height, width]) at
+    /// `placement` in the frame.
+    fn new(
+        placement: Placement,
+        frame: (f64, f64),
+        widget: (f64, f64),
+        thermal_shape: [usize; 2],
+    ) -> ViewMap {
+        let (scale, off_x, off_y) = fit_transform(frame.0, frame.1, widget.0, widget.1);
+        ViewMap {
+            ox: off_x + placement.ox * scale,
+            oy: off_y + placement.oy * scale,
+            sx: placement.sx * scale,
+            sy: placement.sy * scale,
+            width: thermal_shape[1] as u32,
+            height: thermal_shape[0] as u32,
+        }
+    }
+
+    /// Drawing-area position of a thermal coordinate.
+    fn point(&self, x: f64, y: f64) -> (f64, f64) {
+        (self.ox + x * self.sx, self.oy + y * self.sy)
+    }
+
+    /// Drawing-area position of a thermal pixel's centre.
+    fn centre(&self, x: u32, y: u32) -> (f64, f64) {
+        self.point(f64::from(x) + 0.5, f64::from(y) + 0.5)
+    }
+
+    /// Drawing-area pixels per thermal pixel, for marker sizes.
+    fn scale(&self) -> f64 {
+        (self.sx + self.sy) / 2.0
+    }
+
+    /// Thermal coordinate under a drawing-area position (unclamped).
+    fn thermal(&self, x: f64, y: f64) -> (f64, f64) {
+        ((x - self.ox) / self.sx, (y - self.oy) / self.sy)
+    }
+
+    /// The thermal pixel under a drawing-area position, or `None` outside
+    /// the thermal image (letterbox margins, or the photo around the inset).
+    fn pixel_at(&self, x: f64, y: f64) -> Option<(u32, u32)> {
+        let (tx, ty) = self.thermal(x, y);
+        // Compare as floats: a negative value cast to an integer saturates
+        // to 0 and would map the margins onto row/column 0.
+        let inside =
+            tx >= 0.0 && ty >= 0.0 && tx < f64::from(self.width) && ty < f64::from(self.height);
+        inside.then_some((tx as u32, ty as u32))
+    }
+
+    /// Like `pixel_at`, but positions outside clamp to the nearest edge
+    /// pixel, so a drag past the edge pins the spot there.
+    fn pixel_at_clamped(&self, x: f64, y: f64) -> (u32, u32) {
+        let (tx, ty) = self.thermal(x, y);
+        let clamp = |v: f64, n: u32| v.floor().clamp(0.0, f64::from(n.max(1) - 1)) as u32;
+        (clamp(tx, self.width), clamp(ty, self.height))
+    }
+}
+
 /// Trace all measurement shapes into one path, then stroke it twice: a dark
 /// casing under a white core keeps markers visible on any palette.
-fn draw_measurement_overlay(
-    ctx: &cairo::Context,
-    measurements: &[Measurement],
-    scale: f64,
-    off_x: f64,
-    off_y: f64,
-) {
+fn draw_measurement_overlay(ctx: &cairo::Context, measurements: &[Measurement], map: &ViewMap) {
     for m in measurements {
-        trace_measurement(ctx, m, scale, off_x, off_y);
+        trace_measurement(ctx, m, map);
     }
     ctx.set_source_rgba(0.0, 0.0, 0.0, 0.8);
     ctx.set_line_width(3.0);
@@ -683,15 +782,13 @@ fn draw_measurement_overlay(
     let _ = ctx.stroke();
 }
 
-/// Add one measurement's outline to the current path. Coordinates are thermal
-/// pixels; `scale`/`off_*` map them into widget space, targeting pixel centres.
-fn trace_measurement(ctx: &cairo::Context, m: &Measurement, scale: f64, off_x: f64, off_y: f64) {
-    let px = |v: u32| off_x + (v as f64 + 0.5) * scale;
-    let py = |v: u32| off_y + (v as f64 + 0.5) * scale;
-    let arm = spot_arm(scale);
+/// Add one measurement's outline to the current path. Coordinates are
+/// thermal pixels; `map` places them in the drawing area.
+fn trace_measurement(ctx: &cairo::Context, m: &Measurement, map: &ViewMap) {
+    let arm = spot_arm(map.scale());
     match m {
         Measurement::Spot { x, y, .. } | Measurement::Endpoint { x, y, .. } => {
-            let (cx, cy) = (px(*x), py(*y));
+            let (cx, cy) = map.centre(*x, *y);
             ctx.move_to(cx - arm, cy);
             ctx.line_to(cx + arm, cy);
             ctx.move_to(cx, cy - arm);
@@ -699,11 +796,14 @@ fn trace_measurement(ctx: &cairo::Context, m: &Measurement, scale: f64, off_x: f
         }
         // Area params are x, y, width, height (flyr 0.7 misnames w/h as x2/y2)
         Measurement::Area { x: x1, y: y1, width: w, height: h, .. } => {
-            ctx.rectangle(px(*x1), py(*y1), *w as f64 * scale, *h as f64 * scale);
+            let (left, top) = map.centre(*x1, *y1);
+            ctx.rectangle(left, top, f64::from(*w) * map.sx, f64::from(*h) * map.sy);
         }
         Measurement::Line { x1, y1, x2, y2, .. } => {
-            ctx.move_to(px(*x1), py(*y1));
-            ctx.line_to(px(*x2), py(*y2));
+            let (ax, ay) = map.centre(*x1, *y1);
+            let (bx, by) = map.centre(*x2, *y2);
+            ctx.move_to(ax, ay);
+            ctx.line_to(bx, by);
         }
         // Ellipse params: centre, then the two semi-axis endpoints
         Measurement::Ellipse { params, .. } if params.len() >= 6 => {
@@ -712,12 +812,15 @@ fn trace_measurement(ctx: &cairo::Context, m: &Measurement, scale: f64, off_x: f
             let (vx, vy) = (params[4] as f64 - xc, params[5] as f64 - yc);
             let (ru, rv) = (ux.hypot(uy), vx.hypot(vy));
             if ru > 0.0 && rv > 0.0 {
-                // Build the path under a warped CTM, restore before stroking
-                // so the line width stays uniform.
+                // Build the path under a warped CTM (thermal → drawing area,
+                // then the ellipse's own rotation and radii), restore before
+                // stroking so the line width stays uniform.
                 let _ = ctx.save();
-                ctx.translate(px(params[0]), py(params[1]));
+                let (cx, cy) = map.point(xc + 0.5, yc + 0.5);
+                ctx.translate(cx, cy);
+                ctx.scale(map.sx, map.sy);
                 ctx.rotate(uy.atan2(ux));
-                ctx.scale(ru * scale, rv * scale);
+                ctx.scale(ru, rv);
                 ctx.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
                 let _ = ctx.restore();
             }
@@ -733,36 +836,43 @@ fn spot_arm(scale: f64) -> f64 {
     6.0f64.max(0.5 * scale)
 }
 
-/// Write each spot's label and temperature beside its crosshair, with the
-/// same dark casing as the markers so it reads on any palette. `transform`
-/// is (scale, off_x, off_y) from `fit_transform`; `size` is the drawing
-/// area's, used to keep labels inside it.
+/// Direction of a spot's label from its crosshair: right, 22.5° below
+/// the horizontal, so it sits clear of the horizontal arm.
+const LABEL_ANGLE: f64 = std::f64::consts::PI / 8.0;
+
+/// Write each spot's name with its temperature on the line below, beside
+/// the crosshair, with the same dark casing as the markers so it reads on
+/// any palette. `size` is the drawing area's, used to keep labels inside it.
 fn draw_spot_labels(
     ctx: &cairo::Context,
     thermogram: &Thermogram,
     measurements: &[Measurement],
     unit: TempUnit,
-    transform: (f64, f64, f64),
+    map: &ViewMap,
     size: (f64, f64),
 ) {
-    let (scale, off_x, off_y) = transform;
     ctx.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
     ctx.set_font_size(12.0);
-    let arm = spot_arm(scale);
+    let (ascent, line_h) =
+        ctx.font_extents().map(|e| (e.ascent(), e.height())).unwrap_or((11.0, 14.0));
+    let gap = spot_arm(map.scale()) + 4.0;
     for m in measurements {
         let Measurement::Spot { label, x, y } = m else { continue };
         let Some(stats) = m.measurement_stats(thermogram.thermal()) else { continue };
-        let text = match label.as_str() {
-            "" => unit.format(stats.avg),
-            l => format!("{l}  {}", unit.format(stats.avg)),
-        };
-        let cx = off_x + (*x as f64 + 0.5) * scale;
-        let cy = off_y + (*y as f64 + 0.5) * scale;
-        let (text_w, text_h) =
-            ctx.text_extents(&text).map(|e| (e.x_advance(), e.height())).unwrap_or((0.0, 0.0));
-        let (tx, ty) = label_origin(cx, cy, arm + 3.0, text_w, text_h, size);
-        ctx.move_to(tx, ty);
-        ctx.text_path(&text);
+        let value = unit.format(stats.avg);
+        let lines: Vec<&str> =
+            if label.is_empty() { vec![&value] } else { vec![label.as_str(), &value] };
+        let block_w = lines
+            .iter()
+            .map(|l| ctx.text_extents(l).map(|e| e.x_advance()).unwrap_or(0.0))
+            .fold(0.0, f64::max);
+        let block_h = line_h * lines.len() as f64;
+        let (cx, cy) = map.centre(*x, *y);
+        let (left, top) = label_origin(cx, cy, gap, block_w, block_h, size);
+        for (i, line) in lines.iter().enumerate() {
+            ctx.move_to(left, top + ascent + i as f64 * line_h);
+            ctx.text_path(line);
+        }
     }
     ctx.set_source_rgba(0.0, 0.0, 0.0, 0.8);
     ctx.set_line_width(3.0);
@@ -771,9 +881,9 @@ fn draw_spot_labels(
     let _ = ctx.fill();
 }
 
-/// Baseline origin for a text_w×text_h label beside a crosshair at (cx, cy):
-/// above-right by default, flipped left or below where it would leave the
-/// drawing area, and finally clamped into it.
+/// Top-left corner for a text_w×text_h label block beside a crosshair at
+/// (cx, cy): `gap` away at `LABEL_ANGLE` below the right; mirrored to the
+/// left or above where it would leave the drawing area, then clamped.
 fn label_origin(
     cx: f64,
     cy: f64,
@@ -782,15 +892,16 @@ fn label_origin(
     text_h: f64,
     (width, height): (f64, f64),
 ) -> (f64, f64) {
-    let mut tx = cx + gap;
-    if tx + text_w > width {
-        tx = cx - gap - text_w;
+    let (dx, dy) = (gap * LABEL_ANGLE.cos(), gap * LABEL_ANGLE.sin());
+    let mut left = cx + dx;
+    if left + text_w > width {
+        left = cx - dx - text_w;
     }
-    let mut ty = cy - gap;
-    if ty - text_h < 0.0 {
-        ty = cy + gap + text_h;
+    let mut top = cy + dy;
+    if top + text_h > height {
+        top = cy - dy - text_h;
     }
-    (tx.clamp(0.0, (width - text_w).max(0.0)), ty.clamp(text_h.min(height), height))
+    (left.clamp(0.0, (width - text_w).max(0.0)), top.clamp(0.0, (height - text_h).max(0.0)))
 }
 
 /// Scale and top-left offset of an img_w×img_h image fitted into a widget
@@ -802,47 +913,11 @@ fn fit_transform(img_w: f64, img_h: f64, widget_w: f64, widget_h: f64) -> (f64, 
     (scale, off_x, off_y)
 }
 
-/// Map a widget-space position to image pixel coordinates, or `None` when the
-/// position falls in the letterbox margins around the painted image.
-fn widget_to_image(
-    x: f64,
-    y: f64,
-    img_w: usize,
-    img_h: usize,
-    widget_w: f64,
-    widget_h: f64,
-) -> Option<(usize, usize)> {
-    let (scale, off_x, off_y) = fit_transform(img_w as f64, img_h as f64, widget_w, widget_h);
-    let ix = (x - off_x) / scale;
-    let iy = (y - off_y) / scale;
-    // The < 0 check must happen in floating point: a negative value cast to
-    // usize saturates to 0, silently mapping margins onto row/column 0.
-    if ix < 0.0 || iy < 0.0 {
-        return None;
-    }
-    let (ix, iy) = (ix as usize, iy as usize);
-    (ix < img_w && iy < img_h).then_some((ix, iy))
-}
-
-/// Like `widget_to_image`, but positions outside the painted image clamp to
-/// the nearest edge pixel instead of being rejected.
-fn widget_to_image_clamped(
-    x: f64,
-    y: f64,
-    img_w: usize,
-    img_h: usize,
-    widget_w: f64,
-    widget_h: f64,
-) -> (usize, usize) {
-    let (scale, off_x, off_y) = fit_transform(img_w as f64, img_h as f64, widget_w, widget_h);
-    let clamp = |v: f64, n: usize| (v.max(0.0) as usize).min(n.saturating_sub(1));
-    (clamp((x - off_x) / scale, img_w), clamp((y - off_y) / scale, img_h))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{RenderJob, RenderMode, label_origin, widget_to_image, widget_to_image_clamped};
+    use super::{Placement, RenderJob, RenderMode, ViewMap, label_origin};
     use crate::domain::align::Adjust;
+    use libblackbody::pip::{PipGeometry, PipRect};
     use libblackbody::{Thermogram, ThermogramTrait};
     use std::sync::Arc;
 
@@ -884,39 +959,92 @@ mod tests {
         );
     }
 
-    #[test]
-    fn labels_flip_to_stay_inside() {
-        let size = (640.0, 480.0);
-        // Room above-right: default placement.
-        assert_eq!(label_origin(100.0, 100.0, 9.0, 80.0, 10.0, size), (109.0, 91.0));
-        // At the right edge: flips to the left of the crosshair.
-        assert_eq!(label_origin(639.0, 100.0, 9.0, 80.0, 10.0, size), (550.0, 91.0));
-        // At the top edge: flips below the crosshair.
-        assert_eq!(label_origin(100.0, 2.0, 9.0, 80.0, 10.0, size), (109.0, 21.0));
+    fn close(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
     }
 
     #[test]
-    fn clamped_mapping_pins_to_edges() {
-        // 100×50 image in a 200×200 widget: scale 2, y-offset 50.
-        assert_eq!(widget_to_image_clamped(20.0, 60.0, 100, 50, 200.0, 200.0), (10, 5));
-        assert_eq!(widget_to_image_clamped(-30.0, 0.0, 100, 50, 200.0, 200.0), (0, 0));
-        assert_eq!(widget_to_image_clamped(500.0, 500.0, 100, 50, 200.0, 200.0), (99, 49));
+    fn labels_sit_below_right_and_flip_to_stay_inside() {
+        let size = (640.0, 480.0);
+        let (dx, dy) = (10.0 * super::LABEL_ANGLE.cos(), 10.0 * super::LABEL_ANGLE.sin());
+        // Room below-right: 22.5° below the horizontal.
+        assert!(close(
+            label_origin(100.0, 100.0, 10.0, 80.0, 30.0, size),
+            (100.0 + dx, 100.0 + dy)
+        ));
+        // At the right edge: mirrored to the left of the crosshair.
+        assert!(close(
+            label_origin(639.0, 100.0, 10.0, 80.0, 30.0, size),
+            (639.0 - dx - 80.0, 100.0 + dy)
+        ));
+        // At the bottom edge: mirrored above it.
+        assert!(close(
+            label_origin(100.0, 470.0, 10.0, 80.0, 30.0, size),
+            (100.0 + dx, 470.0 - dy - 30.0)
+        ));
+    }
+
+    /// Thermal render: a 100×50 thermal image in a 200×200 widget, scale 2,
+    /// painted 200×100 at y-offset 50.
+    fn thermal_map() -> ViewMap {
+        let placement = Placement::stretched([50, 100], 100, 50);
+        ViewMap::new(placement, (100.0, 50.0), (200.0, 200.0), [50, 100])
     }
 
     #[test]
     fn maps_painted_area_and_rejects_margins() {
-        // 100×50 image in a 200×200 widget: scale 2, painted 200×100, y-offset 50.
-        assert_eq!(widget_to_image(0.0, 50.0, 100, 50, 200.0, 200.0), Some((0, 0)));
-        assert_eq!(widget_to_image(0.0, 100.0, 100, 50, 200.0, 200.0), Some((0, 25)));
-        assert_eq!(widget_to_image(199.0, 149.0, 100, 50, 200.0, 200.0), Some((99, 49)));
+        let map = thermal_map();
+        assert_eq!(map.pixel_at(0.0, 50.0), Some((0, 0)));
+        assert_eq!(map.pixel_at(0.0, 100.0), Some((0, 25)));
+        assert_eq!(map.pixel_at(199.0, 149.0), Some((99, 49)));
+        // Letterbox margins must not map onto row 0 or the last row.
+        assert_eq!(map.pixel_at(10.0, 40.0), None);
+        assert_eq!(map.pixel_at(10.0, 151.0), None);
+        assert_eq!(map.centre(0, 0), (1.0, 51.0));
+    }
 
-        // Letterbox margins above/below the image previously saturated the
-        // negative offset to 0 and reported row 0 temperatures.
-        assert_eq!(widget_to_image(10.0, 40.0, 100, 50, 200.0, 200.0), None);
-        assert_eq!(widget_to_image(10.0, 151.0, 100, 50, 200.0, 200.0), None);
+    #[test]
+    fn clamped_mapping_pins_to_edges() {
+        let map = thermal_map();
+        assert_eq!(map.pixel_at_clamped(20.0, 60.0), (10, 5));
+        assert_eq!(map.pixel_at_clamped(-30.0, 0.0), (0, 0));
+        assert_eq!(map.pixel_at_clamped(500.0, 500.0), (99, 49));
+    }
 
-        // 50×100 image in the same widget: x margins instead.
-        assert_eq!(widget_to_image(40.0, 10.0, 50, 100, 200.0, 200.0), None);
-        assert_eq!(widget_to_image(160.0, 10.0, 50, 100, 200.0, 200.0), None);
+    /// An edge-overlay render upscaled 4× maps exactly like the plain one.
+    #[test]
+    fn upscaled_render_maps_like_plain() {
+        let upscaled = Placement::stretched([50, 100], 400, 200);
+        let map = ViewMap::new(upscaled, (400.0, 200.0), (200.0, 200.0), [50, 100]);
+        assert_eq!(map, thermal_map());
+    }
+
+    /// Composite: the thermal crop (10, 5) 40×20 drawn at (100, 50) 160×80
+    /// on a 400×200 photo, shown 1:1. Thermal pixel (10, 5) is the inset's
+    /// corner; pixels left of the crop land on the photo.
+    #[test]
+    fn composite_maps_through_the_geometry() {
+        let geometry = PipGeometry {
+            source: PipRect { x: 10, y: 5, width: 40, height: 20 },
+            destination: PipRect { x: 100, y: 50, width: 160, height: 80 },
+        };
+        let placement = Placement::of_geometry(&geometry);
+        let map = ViewMap::new(placement, (400.0, 200.0), (400.0, 200.0), [50, 100]);
+        assert_eq!(map.point(10.0, 5.0), (100.0, 50.0));
+        assert_eq!(map.pixel_at(101.0, 51.0), Some((10, 5)));
+        assert_eq!(map.pixel_at(259.0, 129.0), Some((49, 24)));
+        assert_eq!(map.pixel_at(98.0, 51.0), Some((9, 5)));
+        // Beyond the thermal image entirely (thermal x < 0).
+        assert_eq!(map.pixel_at(50.0, 51.0), None);
+    }
+
+    /// Spots follow the same placement as the rendered composite.
+    #[test]
+    fn composite_render_reports_its_placement() {
+        let (t, job) = e5_job(false, true);
+        let (_, placement) = job.run_placed();
+        assert_eq!(placement, Some(Placement::of_geometry(&t.pip_geometry().unwrap())));
+        let (_, placement) = e5_job(false, false).1.run_placed();
+        assert_eq!(placement, None);
     }
 }

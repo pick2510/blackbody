@@ -20,8 +20,10 @@ use uom::si::f32::ThermodynamicTemperature;
 use uom::si::thermodynamic_temperature::kelvin;
 
 use super::alignment::AlignState;
+use super::canvas::Placement;
 use super::dialogs::tr;
 use super::palettes::PALETTES;
+use super::sidebar::prefixed_labels;
 use super::ui::Ui;
 use crate::domain::align::Adjust;
 use crate::domain::units::TempUnit;
@@ -37,8 +39,9 @@ fn app_settings() -> Option<gio::Settings> {
     schema.has_key("temperature-unit").then(|| gio::Settings::new("eu.nimmerfort.blackbody"))
 }
 
-/// BGRA pixels plus width and height, shared with the render thread.
-type SharedImage = Arc<Mutex<Option<(Vec<u8>, i32, i32)>>>;
+/// BGRA pixels, width, height and where the thermal image lies in the
+/// frame, shared with the render thread.
+type SharedImage = Arc<Mutex<Option<(Vec<u8>, i32, i32, Option<Placement>)>>>;
 
 pub struct AppState {
     pub(super) ui: Ui,
@@ -53,6 +56,9 @@ pub struct AppState {
     /// Cairo surface over the latest frame, built once per frame by
     /// `current_surface` (main thread only — ImageSurface is not Send).
     pub(super) image_surface: RefCell<Option<cairo::ImageSurface>>,
+    /// Where the thermal image lies in that frame; `None` for the photo
+    /// alone. Travels with the frame, so spots match what is on screen.
+    pub(super) surface_placement: Cell<Option<Placement>>,
     /// Bumped per render request; stale render threads compare and drop out.
     pub(super) render_generation: Arc<AtomicU64>,
     pub(super) mouse_pos: Cell<(f64, f64)>,
@@ -109,6 +115,7 @@ impl AppState {
             zoom_factor: Cell::new(1.0),
             image_bgra: Arc::new(Mutex::new(None)),
             image_surface: RefCell::new(None),
+            surface_placement: Cell::new(None),
             render_generation: Arc::new(AtomicU64::new(0)),
             mouse_pos: Cell::new((0.0, 0.0)),
             action_export: SimpleAction::new("export", None),
@@ -252,7 +259,7 @@ impl AppState {
         self.min_temp.set(*min);
         self.max_temp.set(*max);
         self.populate_info_sidebar(Some(&thermogram));
-        *self.measurements.borrow_mut() = thermogram.measurements();
+        *self.measurements.borrow_mut() = prefixed_labels(thermogram.measurements());
         self.dragged_spot.set(None);
 
         let has_visual = thermogram.has_visual();

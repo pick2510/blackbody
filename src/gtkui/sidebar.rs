@@ -366,6 +366,28 @@ fn fill_measurement_row(row: &ActionRow, thermogram: &Thermogram, m: &Measuremen
     row.set_subtitle(subtitle.trim_end());
 }
 
+/// Some FLIR cameras (the Edge Pro) store a bare number ("1") as a
+/// measurement's label and display it with a type prefix ("Sp1"); others
+/// (the E5) store "Sp1" itself. Add the prefix to bare numbers, so names
+/// look the same for every camera and new spots continue the numbering.
+pub(super) fn prefixed_labels(mut measurements: Vec<Measurement>) -> Vec<Measurement> {
+    for m in &mut measurements {
+        let (label, prefix) = match m {
+            Measurement::Spot { label, .. } => (label, "Sp"),
+            Measurement::Area { label, .. } => (label, "Bx"),
+            Measurement::Line { label, .. } => (label, "Li"),
+            Measurement::Ellipse { label, .. } => (label, "El"),
+            Measurement::Endpoint { .. }
+            | Measurement::Alarm { .. }
+            | Measurement::Difference { .. } => continue,
+        };
+        if !label.is_empty() && label.chars().all(|c| c.is_ascii_digit()) {
+            *label = format!("{prefix}{label}");
+        }
+    }
+    measurements
+}
+
 fn measurement_label(m: &Measurement) -> &str {
     match m {
         Measurement::Spot { label, .. }
@@ -431,5 +453,29 @@ fn format_exif_datetime(s: &str) -> String {
         format!("{}-{}-{} {}", &s[0..4], &s[5..7], &s[8..10], &s[11..16])
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefixed_labels;
+    use libblackbody::Measurement;
+
+    #[test]
+    fn bare_numbers_get_the_camera_prefix() {
+        let ms = prefixed_labels(vec![
+            Measurement::Spot { label: "1".into(), x: 0, y: 0 },
+            Measurement::Spot { label: "Sp2".into(), x: 0, y: 0 },
+            Measurement::Spot { label: String::new(), x: 0, y: 0 },
+            Measurement::Area { label: "1".into(), x: 0, y: 0, width: 1, height: 1 },
+        ]);
+        let labels: Vec<&str> = ms
+            .iter()
+            .map(|m| match m {
+                Measurement::Spot { label, .. } | Measurement::Area { label, .. } => label.as_str(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(labels, ["Sp1", "Sp2", "", "Bx1"]);
     }
 }
