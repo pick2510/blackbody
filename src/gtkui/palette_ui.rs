@@ -17,7 +17,54 @@ use super::palettes::PALETTES;
 impl AppState {
     pub(super) fn connect_palette_ui(this: &Rc<Self>) {
         Self::setup_palette_popover(this);
+        Self::setup_edge_slider(this);
         Self::connect_color_bar(this);
+    }
+
+    /// "Edges" slider at the top of the popover: blends outlines from the
+    /// file's visual photo onto the thermal image. Starts at 0 (off) and
+    /// keeps its value when browsing to other files.
+    fn setup_edge_slider(this: &Rc<Self>) {
+        let palette = &this.ui.palette;
+        let heading = Label::builder().label(gettext("Edges")).xalign(0.0).build();
+        heading.add_css_class("heading");
+
+        let scale = &palette.edge_scale;
+        scale.set_value(0.0);
+        scale.set_draw_value(true);
+        scale.set_value_pos(gtk4::PositionType::Right);
+        scale.set_digits(0);
+        scale.set_hexpand(true);
+        scale.set_tooltip_text(Some(&gettext("Outlines from the visual photo")));
+        scale.set_format_value_func(|_, v| format!("{v:.0} %"));
+        let that = this.clone();
+        scale.connect_value_changed(move |s| {
+            that.edge_opacity.set((s.value() / 100.0) as f32);
+            that.draw_render_threaded();
+        });
+
+        let hint = &palette.edge_hint;
+        hint.set_label(&gettext("Needs a file with an aligned visual photo"));
+        hint.set_xalign(0.0);
+        hint.set_wrap(true);
+        hint.add_css_class("caption");
+        hint.add_css_class("dim-label");
+
+        let section = gtk4::Box::new(Orientation::Vertical, 4);
+        section.append(&heading);
+        section.append(scale);
+        section.append(hint);
+        section.append(&palette.alignment.section);
+        palette.palette_box.prepend(&section);
+        this.set_edges_available(false);
+    }
+
+    /// Enable the edge slider only for files whose photo can be aligned with
+    /// the thermal image (picture-in-picture geometry and an embedded photo).
+    pub(super) fn set_edges_available(&self, available: bool) {
+        self.ui.palette.edge_scale.set_sensitive(available);
+        self.ui.palette.edge_hint.set_visible(!available);
+        self.set_alignment_available(available);
     }
 
     fn setup_palette_popover(this: &Rc<Self>) {

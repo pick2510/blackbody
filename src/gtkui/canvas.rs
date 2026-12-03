@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use gettextrs::gettext;
@@ -18,6 +19,8 @@ use rgb::RGB8;
 use uom::si::f32::ThermodynamicTemperature;
 
 use super::app_window::AppState;
+use crate::domain::align::Adjust;
+use crate::domain::edges;
 use crate::domain::units::TempUnit;
 use libblackbody::{Measurement, Thermogram, ThermogramTrait};
 
@@ -73,12 +76,7 @@ impl AppState {
     /// generation may publish, otherwise a slow older render would overwrite
     /// a newer one.
     pub(super) fn draw_render_threaded(&self) {
-        let Some(thermogram) = self.thermogram.borrow().clone() else { return };
-        let min = self.min_temp.get();
-        let max = self.max_temp.get();
-        let palette: Vec<[f32; 3]> = self.active_palette.borrow().clone();
-        let thermal_mode = self.is_thermal_mode();
-        let pip_mode = self.is_overlay_mode();
+        let Some(job) = self.render_job() else { return };
         let img_ref = SendWeakRef::from(self.ui.canvas.image.downgrade());
         let surface_arc = self.image_bgra.clone();
         let generation = self.render_generation.clone();
@@ -88,7 +86,7 @@ impl AppState {
             if generation.load(Ordering::Relaxed) != my_gen {
                 return; // superseded while queued; skip the expensive render
             }
-            let image = render_for_mode(&thermogram, min, max, &palette, thermal_mode, pip_mode);
+            let image = job.run();
             let (w, h) = (image.width() as i32, image.height() as i32);
             let bgra = rgb_to_bgra(image);
             MainContext::default().invoke(move || {
@@ -101,6 +99,23 @@ impl AppState {
                 }
             });
         });
+    }
+
+    /// Everything needed to render what the canvas shows, detached from the
+    /// UI so it can run on a worker thread or be saved to a file.
+    pub(super) fn render_job(&self) -> Option<RenderJob> {
+        Some(RenderJob {
+            thermogram: self.thermogram.borrow().clone()?,
+            min: self.min_temp.get(),
+            max: self.max_temp.get(),
+            palette: self.active_palette.borrow().clone(),
+            mode: RenderMode {
+                thermal: self.is_thermal_mode(),
+                pip: self.is_overlay_mode(),
+                edge_opacity: self.edge_opacity.get(),
+                adjust: self.effective_adjust(),
+            },
+        })
     }
 
     fn connect_pixel_tooltip(this: &Rc<Self>) {
@@ -181,13 +196,18 @@ impl AppState {
         let _ = ctx.paint();
         let _ = ctx.restore();
 
-        // ponytail: measurement coords are thermal pixels, which map 1:1 onto the
+        // ponytail: measurement coords are thermal pixels, which map onto the
         // thermal render only; add the PiP transform if overlays are wanted there.
         if !self.spots_interactive() {
             return;
         }
         let thermogram = self.thermogram.borrow();
         let Some(thermogram) = thermogram.as_ref() else { return };
+        // The render may be upscaled (edge overlay), so map from thermal
+        // pixels rather than from the surface's own pixels.
+        let shape = thermogram.thermal_shape();
+        let (scale, off_x, off_y) =
+            fit_transform(shape[1] as f64, shape[0] as f64, width as f64, height as f64);
         let measurements = self.measurements.borrow();
         draw_measurement_overlay(ctx, &measurements, scale, off_x, off_y);
         let size = (width as f64, height as f64);
@@ -459,13 +479,25 @@ impl AppState {
         if !self.zoom_fit.get() {
             return self.zoom_factor.get();
         }
-        self.current_surface()
-            .map(|surface| {
+        self.logical_image_size()
+            .map(|(w, h)| {
                 let vw = self.ui.canvas.scrolled_window.width() as f64;
                 let vh = self.ui.canvas.scrolled_window.height() as f64;
-                (vw / surface.width() as f64).min(vh / surface.height() as f64)
+                (vw / w).min(vh / h)
             })
             .unwrap_or(1.0)
+    }
+
+    /// The size zoom percentages refer to: the thermal resolution in thermal
+    /// mode (whose render the edge overlay may upscale), else the frame's own.
+    fn logical_image_size(&self) -> Option<(f64, f64)> {
+        if self.is_thermal_mode()
+            && let Some(t) = self.thermogram.borrow().as_ref()
+        {
+            let shape = t.thermal_shape();
+            return Some((shape[1] as f64, shape[0] as f64));
+        }
+        self.current_surface().map(|s| (s.width() as f64, s.height() as f64))
     }
 
     /// Adjust the scroll position so the image point under the cursor stays
@@ -482,9 +514,9 @@ impl AppState {
         // Pre-expand the adjustment bounds to the new image size so that
         // set_value below is not clamped to the old (smaller) upper.
         // The layout pass will confirm the same values from set_size_request.
-        if let Some(surface) = self.current_surface() {
-            hadj.set_upper((surface.width() as f64 * new_factor).ceil());
-            vadj.set_upper((surface.height() as f64 * new_factor).ceil());
+        if let Some((w, h)) = self.logical_image_size() {
+            hadj.set_upper((w * new_factor).ceil());
+            vadj.set_upper((h * new_factor).ceil());
         }
         hadj.set_value(img_x * ratio - mx);
         vadj.set_value(img_y * ratio - my);
@@ -499,9 +531,8 @@ impl AppState {
             self.ui.osd.zoom_label.set_text(&gettext("Fit"));
         } else {
             let factor = self.zoom_factor.get();
-            if let Some(surface) = self.current_surface() {
-                let w = (surface.width() as f64 * factor) as i32;
-                let h = (surface.height() as f64 * factor) as i32;
+            if let Some((w, h)) = self.logical_image_size() {
+                let (w, h) = ((w * factor) as i32, (h * factor) as i32);
                 // Center within the viewport so the image doesn't stretch to fill it.
                 // The viewport always allocates max(natural, viewport_size); halign=center
                 // keeps the DrawingArea at its natural (= size_request) size within that.
@@ -534,8 +565,6 @@ impl AppState {
     }
 }
 
-/// The pixels for the given display mode, falling back to the thermal render
-/// when the file lacks the visual/PiP data.
 /// The open-hand cursor, falling back to the legacy X11 name "openhand" for
 /// themes that don't ship the CSS name. `set_cursor_from_name` alone would
 /// fall back to the arrow, which reads as "dragging is not possible".
@@ -552,22 +581,74 @@ fn move_cursor() -> Option<gtk4::gdk::Cursor> {
     Cursor::from_name("move", fallback.as_ref()).or(fallback)
 }
 
+/// A render of the current view: see `AppState::render_job`.
+pub(super) struct RenderJob {
+    thermogram: Arc<Thermogram>,
+    min: ThermodynamicTemperature,
+    max: ThermodynamicTemperature,
+    palette: Vec<[f32; 3]>,
+    mode: RenderMode,
+}
+
+impl RenderJob {
+    pub(super) fn run(&self) -> ImgVec<RGB8> {
+        render_for_mode(&self.thermogram, self.min, self.max, &self.palette, self.mode)
+    }
+}
+
+/// What `render_for_mode` should produce.
+#[derive(Clone, Copy)]
+struct RenderMode {
+    thermal: bool,
+    pip: bool,
+    /// Edge overlay strength, 0 (off) to 1.
+    edge_opacity: f32,
+    /// Correction to the file's stored photo alignment.
+    adjust: Adjust,
+}
+
+/// The pixels for the given display mode, falling back to the thermal render
+/// when the file lacks the visual/PiP data. The photo is placed with the
+/// file's stored geometry corrected by `mode.adjust`. With a nonzero edge
+/// opacity, the thermal and overlay renders get outlines from the photo.
 fn render_for_mode(
     thermogram: &Thermogram,
     min: ThermodynamicTemperature,
     max: ThermodynamicTemperature,
     palette: &[[f32; 3]],
-    thermal_mode: bool,
-    pip_mode: bool,
+    mode: RenderMode,
 ) -> ImgVec<RGB8> {
-    if pip_mode {
-        thermogram
-            .picture_in_picture(min, max, palette)
-            .unwrap_or_else(|| thermogram.render(min, max, palette))
-    } else if !thermal_mode {
+    let geometry = || Some(mode.adjust.apply(&thermogram.pip_geometry()?));
+    let edge_source = || {
+        if mode.edge_opacity <= 0.0 {
+            return None;
+        }
+        Some((geometry()?, thermogram.visual()?))
+    };
+    if mode.pip {
+        let render = thermogram.render(min, max, palette);
+        let (Some(geometry), Some(visual)) = (geometry(), thermogram.visual()) else {
+            return render;
+        };
+        let Some(composite) = libblackbody::pip::composite(&visual, &render, &geometry) else {
+            return render;
+        };
+        if mode.edge_opacity <= 0.0 {
+            return composite;
+        }
+        edges::overlay_with_edges(&composite, &visual, &geometry, mode.edge_opacity)
+            .unwrap_or(composite)
+    } else if !mode.thermal {
         thermogram.visual().unwrap_or_else(|| thermogram.render(min, max, palette))
     } else {
-        thermogram.render(min, max, palette)
+        let render = thermogram.render(min, max, palette);
+        match edge_source() {
+            Some((geometry, visual)) => {
+                edges::thermal_with_edges(&render, &visual, &geometry, mode.edge_opacity)
+                    .unwrap_or(render)
+            }
+            None => render,
+        }
     }
 }
 
@@ -757,7 +838,48 @@ fn widget_to_image_clamped(
 
 #[cfg(test)]
 mod tests {
-    use super::{label_origin, widget_to_image, widget_to_image_clamped};
+    use super::{RenderJob, RenderMode, label_origin, widget_to_image, widget_to_image_clamped};
+    use crate::domain::align::Adjust;
+    use libblackbody::{Thermogram, ThermogramTrait};
+    use std::sync::Arc;
+
+    fn e5_job(thermal: bool, pip: bool) -> (Arc<Thermogram>, RenderJob) {
+        let path =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/libblackbody/thermograms/flir_e5_2-pip.jpg");
+        let t = Arc::new(Thermogram::from_file(std::path::Path::new(path)).unwrap());
+        let job = RenderJob {
+            thermogram: t.clone(),
+            min: t.min_temp(),
+            max: t.max_temp(),
+            palette: libblackbody::palettes::TURBO.to_vec(),
+            mode: RenderMode { thermal, pip, edge_opacity: 0.0, adjust: Adjust::default() },
+        };
+        (t, job)
+    }
+
+    /// Without edges or an alignment correction, the view (and so a saved
+    /// render) is exactly what libblackbody renders.
+    #[test]
+    fn plain_views_match_libblackbody() {
+        let (t, job) = e5_job(true, false);
+        assert_eq!(job.run(), t.render(job.min, job.max, &job.palette));
+        let (t, job) = e5_job(false, true);
+        assert_eq!(Some(job.run()), t.picture_in_picture(job.min, job.max, &job.palette));
+    }
+
+    #[test]
+    fn edges_change_the_view() {
+        let (t, mut job) = e5_job(true, false);
+        job.mode.edge_opacity = 0.5;
+        let with_edges = job.run();
+        let plain = t.render(job.min, job.max, &job.palette);
+        // Upscaled for the edges, by the factor the geometry calls for.
+        let k = crate::domain::edges::upscale_factor(&t.pip_geometry().unwrap()) as usize;
+        assert_eq!(
+            [with_edges.width(), with_edges.height()],
+            [plain.width() * k, plain.height() * k]
+        );
+    }
 
     #[test]
     fn labels_flip_to_stay_inside() {

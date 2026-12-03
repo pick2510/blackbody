@@ -1,6 +1,19 @@
 CHANGELOG
 ---------
 
+# Unreleased
+* Measurement spots can be moved by dragging them, and added by
+  double-clicking the image or with the + button in the measurements
+  sidebar; each spot shows its temperature on the image
+* Edge overlay: outlines from the visible-light photo can be blended onto
+  the thermal image (Thermal and Overlay mode), with a strength slider in
+  the palette menu
+* The photo's alignment with the thermal image is corrected automatically
+  for parallax on close-up shots, and can be fine-tuned by hand
+* Save render now saves what is shown, including the display mode, edges
+  and alignment
+* Fixed the Overlay inset of FLIR thermograms being one pixel too small
+
 # 2.3.0 (2026-08-29)
 * Thermograms from DJI drones with a FLIR Tau camera (Zenmuse XT, XTR, and
   some XT2 files) now open; they used to fail to load

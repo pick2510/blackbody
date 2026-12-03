@@ -1,3 +1,4 @@
+mod alignment;
 pub mod app_window;
 mod canvas;
 mod dialogs;
