@@ -18,6 +18,7 @@ use rgb::RGB8;
 use uom::si::f32::ThermodynamicTemperature;
 
 use super::app_window::AppState;
+use crate::domain::units::TempUnit;
 use libblackbody::{Measurement, Thermogram, ThermogramTrait};
 
 impl AppState {
@@ -29,6 +30,8 @@ impl AppState {
         Self::connect_zoom(this);
         Self::connect_zoom_actions(this);
         Self::connect_pan(this);
+        Self::connect_spot_hover(this);
+        Self::connect_add_spot_click(this);
     }
 
     /// The latest rendered frame as a cairo surface. Drains the cross-thread
@@ -180,12 +183,93 @@ impl AppState {
 
         // ponytail: measurement coords are thermal pixels, which map 1:1 onto the
         // thermal render only; add the PiP transform if overlays are wanted there.
-        if !self.draw_measurements.get() || !self.is_thermal_mode() {
+        if !self.spots_interactive() {
             return;
         }
         let thermogram = self.thermogram.borrow();
         let Some(thermogram) = thermogram.as_ref() else { return };
-        draw_measurement_overlay(ctx, &thermogram.measurements(), scale, off_x, off_y);
+        let measurements = self.measurements.borrow();
+        draw_measurement_overlay(ctx, &measurements, scale, off_x, off_y);
+        let size = (width as f64, height as f64);
+        let transform = (scale, off_x, off_y);
+        draw_spot_labels(ctx, thermogram, &measurements, self.temp_unit.get(), transform, size);
+    }
+
+    /// Measurements are drawn, and spots can be dragged, only on the thermal
+    /// render with the overlay switched on.
+    fn spots_interactive(&self) -> bool {
+        self.draw_measurements.get() && self.is_thermal_mode()
+    }
+
+    /// Index of the spot whose crosshair is under the image-widget position
+    /// (x, y), preferring the nearest when several overlap.
+    fn spot_at(&self, x: f64, y: f64) -> Option<usize> {
+        if !self.spots_interactive() {
+            return None;
+        }
+        let thermogram = self.thermogram.borrow();
+        let shape = thermogram.as_ref()?.thermal_shape(); // [height, width]
+        let image = &self.ui.canvas.image;
+        let (scale, off_x, off_y) = fit_transform(
+            shape[1] as f64,
+            shape[0] as f64,
+            image.width() as f64,
+            image.height() as f64,
+        );
+        let radius = spot_arm(scale) + 4.0;
+        self.measurements
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| match m {
+                Measurement::Spot { x: sx, y: sy, .. } => {
+                    let cx = off_x + (*sx as f64 + 0.5) * scale;
+                    let cy = off_y + (*sy as f64 + 0.5) * scale;
+                    Some((i, (cx - x).hypot(cy - y)))
+                }
+                _ => None,
+            })
+            .filter(|&(_, d)| d <= radius)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    /// Move spot `idx` to the thermal pixel under the image-widget position
+    /// (x, y), clamped to the image so a drag past the edge pins it there.
+    fn move_spot(&self, idx: usize, x: f64, y: f64) {
+        let shape = {
+            let thermogram = self.thermogram.borrow();
+            let Some(t) = thermogram.as_ref() else { return };
+            t.thermal_shape()
+        };
+        let image = &self.ui.canvas.image;
+        let (nx, ny) = widget_to_image_clamped(
+            x,
+            y,
+            shape[1],
+            shape[0],
+            image.width() as f64,
+            image.height() as f64,
+        );
+        {
+            let mut ms = self.measurements.borrow_mut();
+            let Some(Measurement::Spot { x: sx, y: sy, .. }) = ms.get_mut(idx) else { return };
+            if (*sx, *sy) == (nx as u32, ny as u32) {
+                return;
+            }
+            (*sx, *sy) = (nx as u32, ny as u32);
+        }
+        self.update_measurement_row(idx);
+        image.queue_draw();
+    }
+
+    /// A point in scrolled-window coordinates, in image-widget coordinates.
+    fn sw_to_image(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let canvas = &self.ui.canvas;
+        let p = canvas
+            .scrolled_window
+            .compute_point(&canvas.image, &gtk4::graphene::Point::new(x as f32, y as f32))?;
+        Some((p.x() as f64, p.y() as f64))
     }
 
     fn connect_range_scales(this: &Rc<Self>) {
@@ -219,26 +303,60 @@ impl AppState {
         this.ui.canvas.scrolled_window.add_controller(motion);
     }
 
-    /// Drag the image to pan, as an alternative to the scrollbars. The
-    /// adjustments clamp to their bounds, so in fit mode (or when the image
-    /// is smaller than the viewport) the drag is a harmless no-op.
+    /// Drag a spot to move it; drag anywhere else to pan, as an alternative
+    /// to the scrollbars. The adjustments clamp to their bounds, so in fit
+    /// mode (or when the image is smaller than the viewport) panning is a
+    /// harmless no-op.
     fn connect_pan(this: &Rc<Self>) {
         let drag = gtk4::GestureDrag::new();
+        // Pan: scroll position at drag start. Spot drag: pointer position at
+        // drag start, in scrolled-window coordinates, so it stays valid if
+        // the view scrolls mid-drag.
         let start = Rc::new(Cell::new((0.0, 0.0)));
+        // Whether this gesture began on a spot. Kept apart from
+        // `dragged_spot`, which a file load or removal may clear mid-drag:
+        // the rest of such a gesture must then do nothing, not pan.
+        let spot_drag = Rc::new(Cell::new(false));
 
         let that = this.clone();
         let start_pos = start.clone();
-        drag.connect_drag_begin(move |_, _, _| {
+        let is_spot_drag = spot_drag.clone();
+        drag.connect_drag_begin(move |_, x, y| {
+            let spot = that.sw_to_image(x, y).and_then(|(ix, iy)| that.spot_at(ix, iy));
+            is_spot_drag.set(spot.is_some());
+            if let Some(idx) = spot {
+                that.dragged_spot.set(Some(idx));
+                start_pos.set((x, y));
+                that.apply_cursor();
+                return;
+            }
             let sw = &that.ui.canvas.scrolled_window;
             start_pos.set((sw.hadjustment().value(), sw.vadjustment().value()));
         });
 
         let that = this.clone();
+        let is_spot_drag = spot_drag.clone();
         drag.connect_drag_update(move |_, dx, dy| {
+            let (x0, y0) = start.get();
+            if is_spot_drag.get() {
+                if let (Some(idx), Some((ix, iy))) =
+                    (that.dragged_spot.get(), that.sw_to_image(x0 + dx, y0 + dy))
+                {
+                    that.move_spot(idx, ix, iy);
+                }
+                return;
+            }
             let sw = &that.ui.canvas.scrolled_window;
-            let (h0, v0) = start.get();
-            sw.hadjustment().set_value(h0 - dx);
-            sw.vadjustment().set_value(v0 - dy);
+            sw.hadjustment().set_value(x0 - dx);
+            sw.vadjustment().set_value(y0 - dy);
+        });
+
+        let that = this.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            spot_drag.set(false);
+            if that.dragged_spot.take().is_some() {
+                that.apply_cursor();
+            }
         });
 
         // Show the open hand whenever the image can be dragged. The bounds
@@ -248,19 +366,72 @@ impl AppState {
         let sw = &this.ui.canvas.scrolled_window;
         for adj in [sw.hadjustment(), sw.vadjustment()] {
             let that = this.clone();
-            adj.connect_changed(move |_| that.update_pan_cursor());
+            adj.connect_changed(move |_| that.apply_cursor());
         }
 
         sw.add_controller(drag);
     }
 
-    /// The open-hand cursor when panning is possible, the default otherwise.
-    /// Set on the drawing area as well as the viewport: during a drag the
-    /// implicit pointer grab resolves the cursor from the widget that took
-    /// the press (the drawing area), so the hand must live there too or it
-    /// reverts to the arrow mid-drag.
-    fn update_pan_cursor(&self) {
-        let cursor = if self.can_pan() { grab_cursor() } else { None };
+    /// Track whether the pointer is over a spot, to show the move cursor.
+    fn connect_spot_hover(this: &Rc<Self>) {
+        let motion = EventControllerMotion::new();
+        let that = this.clone();
+        motion.connect_motion(move |_, x, y| {
+            if that.dragged_spot.get().is_some() {
+                return; // keep the move cursor for the whole drag
+            }
+            let hover = that.spot_at(x, y).is_some();
+            if hover != that.hover_spot.replace(hover) {
+                that.apply_cursor();
+            }
+        });
+        let that = this.clone();
+        motion.connect_leave(move |_| {
+            if that.hover_spot.replace(false) {
+                that.apply_cursor();
+            }
+        });
+        this.ui.canvas.image.add_controller(motion);
+    }
+
+    /// Double-clicking the thermal image adds a spot under the pointer.
+    fn connect_add_spot_click(this: &Rc<Self>) {
+        let click = gtk4::GestureClick::new();
+        let that = this.clone();
+        click.connect_pressed(move |_, n_press, x, y| {
+            if n_press != 2 || !that.is_thermal_mode() || that.spot_at(x, y).is_some() {
+                return;
+            }
+            let shape = {
+                let thermogram = that.thermogram.borrow();
+                let Some(t) = thermogram.as_ref() else { return };
+                t.thermal_shape()
+            };
+            let image = &that.ui.canvas.image;
+            let (w, h) = (image.width() as f64, image.height() as f64);
+            if let Some((ix, iy)) = widget_to_image(x, y, shape[1], shape[0], w, h) {
+                that.add_spot(ix as u32, iy as u32);
+                that.hover_spot.set(true);
+                that.apply_cursor();
+            }
+        });
+        this.ui.canvas.image.add_controller(click);
+    }
+
+    /// The move cursor over (or while dragging) a spot, else the open hand
+    /// when panning is possible, else the default. Set on the drawing area as
+    /// well as the viewport: during a drag the implicit pointer grab resolves
+    /// the cursor from the widget that took the press (the drawing area), so
+    /// it must live there too or it reverts to the arrow mid-drag.
+    fn apply_cursor(&self) {
+        let on_spot = self.hover_spot.get() || self.dragged_spot.get().is_some();
+        let cursor = if on_spot {
+            move_cursor()
+        } else if self.can_pan() {
+            grab_cursor()
+        } else {
+            None
+        };
         self.ui.canvas.scrolled_window.set_cursor(cursor.as_ref());
         self.ui.canvas.image.set_cursor(cursor.as_ref());
     }
@@ -374,6 +545,13 @@ fn grab_cursor() -> Option<gtk4::gdk::Cursor> {
     Cursor::from_name("grab", fallback.as_ref()).or(fallback)
 }
 
+/// The four-way move cursor, with the legacy X11 name as fallback.
+fn move_cursor() -> Option<gtk4::gdk::Cursor> {
+    use gtk4::gdk::Cursor;
+    let fallback = Cursor::from_name("fleur", None);
+    Cursor::from_name("move", fallback.as_ref()).or(fallback)
+}
+
 fn render_for_mode(
     thermogram: &Thermogram,
     min: ThermodynamicTemperature,
@@ -426,7 +604,7 @@ fn draw_measurement_overlay(
 fn trace_measurement(ctx: &cairo::Context, m: &Measurement, scale: f64, off_x: f64, off_y: f64) {
     let px = |v: u32| off_x + (v as f64 + 0.5) * scale;
     let py = |v: u32| off_y + (v as f64 + 0.5) * scale;
-    let arm = 6.0f64.max(0.5 * scale);
+    let arm = spot_arm(scale);
     match m {
         Measurement::Spot { x, y, .. } | Measurement::Endpoint { x, y, .. } => {
             let (cx, cy) = (px(*x), py(*y));
@@ -466,6 +644,71 @@ fn trace_measurement(ctx: &cairo::Context, m: &Measurement, scale: f64, off_x: f
     }
 }
 
+/// Half-length of a spot's crosshair arms in widget pixels.
+fn spot_arm(scale: f64) -> f64 {
+    6.0f64.max(0.5 * scale)
+}
+
+/// Write each spot's label and temperature beside its crosshair, with the
+/// same dark casing as the markers so it reads on any palette. `transform`
+/// is (scale, off_x, off_y) from `fit_transform`; `size` is the drawing
+/// area's, used to keep labels inside it.
+fn draw_spot_labels(
+    ctx: &cairo::Context,
+    thermogram: &Thermogram,
+    measurements: &[Measurement],
+    unit: TempUnit,
+    transform: (f64, f64, f64),
+    size: (f64, f64),
+) {
+    let (scale, off_x, off_y) = transform;
+    ctx.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    ctx.set_font_size(12.0);
+    let arm = spot_arm(scale);
+    for m in measurements {
+        let Measurement::Spot { label, x, y } = m else { continue };
+        let Some(stats) = m.measurement_stats(thermogram.thermal()) else { continue };
+        let text = match label.as_str() {
+            "" => unit.format(stats.avg),
+            l => format!("{l}  {}", unit.format(stats.avg)),
+        };
+        let cx = off_x + (*x as f64 + 0.5) * scale;
+        let cy = off_y + (*y as f64 + 0.5) * scale;
+        let (text_w, text_h) =
+            ctx.text_extents(&text).map(|e| (e.x_advance(), e.height())).unwrap_or((0.0, 0.0));
+        let (tx, ty) = label_origin(cx, cy, arm + 3.0, text_w, text_h, size);
+        ctx.move_to(tx, ty);
+        ctx.text_path(&text);
+    }
+    ctx.set_source_rgba(0.0, 0.0, 0.0, 0.8);
+    ctx.set_line_width(3.0);
+    let _ = ctx.stroke_preserve();
+    ctx.set_source_rgb(1.0, 1.0, 1.0);
+    let _ = ctx.fill();
+}
+
+/// Baseline origin for a text_w×text_h label beside a crosshair at (cx, cy):
+/// above-right by default, flipped left or below where it would leave the
+/// drawing area, and finally clamped into it.
+fn label_origin(
+    cx: f64,
+    cy: f64,
+    gap: f64,
+    text_w: f64,
+    text_h: f64,
+    (width, height): (f64, f64),
+) -> (f64, f64) {
+    let mut tx = cx + gap;
+    if tx + text_w > width {
+        tx = cx - gap - text_w;
+    }
+    let mut ty = cy - gap;
+    if ty - text_h < 0.0 {
+        ty = cy + gap + text_h;
+    }
+    (tx.clamp(0.0, (width - text_w).max(0.0)), ty.clamp(text_h.min(height), height))
+}
+
 /// Scale and top-left offset of an img_w×img_h image fitted into a widget
 /// (content-fit = contain: centred, scaled to fit, aspect ratio kept).
 fn fit_transform(img_w: f64, img_h: f64, widget_w: f64, widget_h: f64) -> (f64, f64, f64) {
@@ -497,9 +740,43 @@ fn widget_to_image(
     (ix < img_w && iy < img_h).then_some((ix, iy))
 }
 
+/// Like `widget_to_image`, but positions outside the painted image clamp to
+/// the nearest edge pixel instead of being rejected.
+fn widget_to_image_clamped(
+    x: f64,
+    y: f64,
+    img_w: usize,
+    img_h: usize,
+    widget_w: f64,
+    widget_h: f64,
+) -> (usize, usize) {
+    let (scale, off_x, off_y) = fit_transform(img_w as f64, img_h as f64, widget_w, widget_h);
+    let clamp = |v: f64, n: usize| (v.max(0.0) as usize).min(n.saturating_sub(1));
+    (clamp((x - off_x) / scale, img_w), clamp((y - off_y) / scale, img_h))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::widget_to_image;
+    use super::{label_origin, widget_to_image, widget_to_image_clamped};
+
+    #[test]
+    fn labels_flip_to_stay_inside() {
+        let size = (640.0, 480.0);
+        // Room above-right: default placement.
+        assert_eq!(label_origin(100.0, 100.0, 9.0, 80.0, 10.0, size), (109.0, 91.0));
+        // At the right edge: flips to the left of the crosshair.
+        assert_eq!(label_origin(639.0, 100.0, 9.0, 80.0, 10.0, size), (550.0, 91.0));
+        // At the top edge: flips below the crosshair.
+        assert_eq!(label_origin(100.0, 2.0, 9.0, 80.0, 10.0, size), (109.0, 21.0));
+    }
+
+    #[test]
+    fn clamped_mapping_pins_to_edges() {
+        // 100×50 image in a 200×200 widget: scale 2, y-offset 50.
+        assert_eq!(widget_to_image_clamped(20.0, 60.0, 100, 50, 200.0, 200.0), (10, 5));
+        assert_eq!(widget_to_image_clamped(-30.0, 0.0, 100, 50, 200.0, 200.0), (0, 0));
+        assert_eq!(widget_to_image_clamped(500.0, 500.0, 100, 50, 200.0, 200.0), (99, 49));
+    }
 
     #[test]
     fn maps_painted_area_and_rejects_margins() {

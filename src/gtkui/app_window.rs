@@ -23,7 +23,7 @@ use super::dialogs::tr;
 use super::palettes::PALETTES;
 use super::ui::Ui;
 use crate::domain::units::TempUnit;
-use libblackbody::{Error, Thermogram, ThermogramTrait};
+use libblackbody::{Error, Measurement, Thermogram, ThermogramTrait};
 
 const UI: &str = "/eu/nimmerfort/blackbody/resources/eu.nimmerfort.blackbody.ui";
 
@@ -57,6 +57,16 @@ pub struct AppState {
     pub(super) action_export: SimpleAction,
     pub(super) action_render: SimpleAction,
     pub(super) draw_measurements: Rc<Cell<bool>>,
+    /// Working copy of the measurements: starts as the file's own, then the
+    /// user can move, add and remove spots. Never written back to the file.
+    pub(super) measurements: RefCell<Vec<Measurement>>,
+    /// Sidebar rows parallel to `measurements`, so a spot drag can refresh
+    /// its one row instead of rebuilding the whole sidebar per motion event.
+    pub(super) measurement_rows: RefCell<Vec<adw::ActionRow>>,
+    /// Index into `measurements` of the spot being dragged, if any.
+    pub(super) dragged_spot: Cell<Option<usize>>,
+    /// Whether the pointer is over a draggable spot (selects the cursor).
+    pub(super) hover_spot: Cell<bool>,
     /// Arc so render threads share the (large) thermogram instead of deep-copying it.
     pub(super) thermogram: RefCell<Option<Arc<Thermogram>>>,
     pub(super) dir_files: RefCell<Vec<PathBuf>>,
@@ -88,6 +98,10 @@ impl AppState {
             action_export: SimpleAction::new("export", None),
             action_render: SimpleAction::new("render", None),
             draw_measurements: Rc::new(Cell::new(true)),
+            measurements: RefCell::new(Vec::new()),
+            measurement_rows: RefCell::new(Vec::new()),
+            dragged_spot: Cell::new(None),
+            hover_spot: Cell::new(false),
             thermogram: RefCell::new(None),
             dir_files: RefCell::new(Vec::new()),
             dir_idx: Cell::new(0),
@@ -216,12 +230,14 @@ impl AppState {
         self.min_temp.set(*min);
         self.max_temp.set(*max);
         self.populate_info_sidebar(Some(&thermogram));
-        self.populate_measurements_sidebar(Some(&thermogram));
+        *self.measurements.borrow_mut() = thermogram.measurements();
+        self.dragged_spot.set(None);
 
         let has_visual = thermogram.has_visual();
         let has_pip = thermogram.has_pip();
         let embedded_palette = thermogram.palette();
         *self.thermogram.borrow_mut() = Some(Arc::new(thermogram));
+        self.populate_measurements_sidebar();
 
         *self.active_palette.borrow_mut() = PALETTES[self.palette_idx.get()].to_vec();
         Self::update_embedded_palette(self, embedded_palette);
@@ -293,7 +309,7 @@ impl AppState {
         }
     }
 
-    fn show_load_error(&self, path: &Path, error: &Error) {
+    fn show_load_error(self: &Rc<Self>, path: &Path, error: &Error) {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.ui.window.set_title(Some(&name));
         *self.thermogram.borrow_mut() = None;
@@ -301,7 +317,9 @@ impl AppState {
         self.disable_controls();
         self.ui.canvas.placeholder.set_visible(false);
         self.populate_info_sidebar(None);
-        self.populate_measurements_sidebar(None);
+        self.measurements.borrow_mut().clear();
+        self.dragged_spot.set(None);
+        self.populate_measurements_sidebar();
 
         let page = &self.ui.canvas.error_page;
         page.set_title(&name);
@@ -434,12 +452,13 @@ impl AppState {
 
     /// Re-render every temperature shown as text after a unit change.
     /// Tooltips and the thermal render need nothing: they compute on demand.
-    fn refresh_temperature_displays(&self) {
+    fn refresh_temperature_displays(self: &Rc<Self>) {
         let unit = self.temp_unit.get();
         self.ui.osd.range_slider.set_unit(unit);
-        let thermogram = self.thermogram.borrow();
-        self.populate_info_sidebar(thermogram.as_deref());
-        self.populate_measurements_sidebar(thermogram.as_deref());
+        self.populate_info_sidebar(self.thermogram.borrow().as_deref());
+        self.populate_measurements_sidebar();
+        // Spot labels on the canvas show temperatures too.
+        self.ui.canvas.image.queue_draw();
     }
 
     /// Left/Right/Home/End browse the directory of the open file.

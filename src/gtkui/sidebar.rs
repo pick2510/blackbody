@@ -76,24 +76,102 @@ impl AppState {
         sidebar.append(&capture_group(t, self.temp_unit.get()));
     }
 
-    pub(super) fn populate_measurements_sidebar(&self, thermogram: Option<&Thermogram>) {
+    /// Rebuild the measurements sidebar from the working copy in
+    /// `self.measurements`, with the stats computed on the loaded thermogram.
+    pub(super) fn populate_measurements_sidebar(self: &Rc<Self>) {
         let sidebar = &self.ui.sidebar.measurements;
         while let Some(child) = sidebar.first_child() {
             sidebar.remove(&child);
         }
+        self.measurement_rows.borrow_mut().clear();
 
-        let measurements = thermogram.map(|t| t.measurements()).unwrap_or_default();
-        let (Some(t), false) = (thermogram, measurements.is_empty()) else {
+        let thermogram = self.thermogram.borrow().clone();
+        let Some(t) = thermogram else {
             sidebar.append(&no_measurements_page());
             return;
         };
         sidebar.append(&self.overlay_switch_group());
 
-        let group = PreferencesGroup::new();
-        for m in measurements {
-            group.add(&measurement_row(t, &m, self.temp_unit.get()));
+        let group = PreferencesGroup::builder()
+            .title(gettext("Measurements"))
+            .description(gettext(
+                "Drag a spot in the thermal view to move it. Double-click the image to add one.",
+            ))
+            .build();
+        let add_btn = gtk4::Button::builder()
+            .icon_name("list-add-symbolic")
+            .valign(gtk4::Align::Center)
+            .css_classes(["flat"])
+            .tooltip_text(gettext("Add spot"))
+            .build();
+        let that = self.clone();
+        add_btn.connect_clicked(move |_| {
+            let thermogram = that.thermogram.borrow().clone();
+            let Some(t) = thermogram else { return };
+            let [h, w] = t.thermal_shape();
+            that.add_spot(w as u32 / 2, h as u32 / 2);
+        });
+        group.set_header_suffix(Some(&add_btn));
+
+        let unit = self.temp_unit.get();
+        let mut rows = Vec::new();
+        for (idx, m) in self.measurements.borrow().iter().enumerate() {
+            let row = ActionRow::new();
+            fill_measurement_row(&row, &t, m, unit);
+            let remove_btn = gtk4::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .valign(gtk4::Align::Center)
+                .css_classes(["flat"])
+                .tooltip_text(gettext("Remove"))
+                .build();
+            let that = self.clone();
+            remove_btn.connect_clicked(move |_| that.remove_measurement(idx));
+            row.add_suffix(&remove_btn);
+            group.add(&row);
+            rows.push(row);
         }
+        *self.measurement_rows.borrow_mut() = rows;
         sidebar.append(&group);
+    }
+
+    /// Refresh one measurement's sidebar row after it moved.
+    pub(super) fn update_measurement_row(&self, idx: usize) {
+        let thermogram = self.thermogram.borrow();
+        let (Some(t), Some(m), Some(row)) = (
+            thermogram.as_ref(),
+            self.measurements.borrow().get(idx).cloned(),
+            self.measurement_rows.borrow().get(idx).cloned(),
+        ) else {
+            return;
+        };
+        fill_measurement_row(&row, t, &m, self.temp_unit.get());
+    }
+
+    /// Add a spot at the given thermal pixel, labelled with the first free
+    /// "SpN" name, and make sure the overlay shows it.
+    pub(super) fn add_spot(self: &Rc<Self>, x: u32, y: u32) {
+        let label = {
+            let ms = self.measurements.borrow();
+            let taken = |name: &str| ms.iter().any(|m| measurement_label(m) == name);
+            (1..).map(|n| format!("Sp{n}")).find(|l| !taken(l)).unwrap()
+        };
+        self.measurements.borrow_mut().push(Measurement::Spot { label, x, y });
+        self.draw_measurements.set(true);
+        self.populate_measurements_sidebar();
+        self.ui.canvas.image.queue_draw();
+    }
+
+    fn remove_measurement(self: &Rc<Self>, idx: usize) {
+        {
+            let mut ms = self.measurements.borrow_mut();
+            if idx >= ms.len() {
+                return;
+            }
+            ms.remove(idx);
+        }
+        self.dragged_spot.set(None);
+        self.populate_measurements_sidebar();
+        self.ui.canvas.image.queue_draw();
     }
 
     /// The "Show in image" switch controlling the measurement overlay.
@@ -270,7 +348,7 @@ fn capture_group(thermogram: &Thermogram, unit: TempUnit) -> PreferencesGroup {
     group
 }
 
-fn measurement_row(thermogram: &Thermogram, m: &Measurement, unit: TempUnit) -> ActionRow {
+fn fill_measurement_row(row: &ActionRow, thermogram: &Thermogram, m: &Measurement, unit: TempUnit) {
     let (kind, label, coords) = describe_measurement(m);
     let subtitle = match label {
         "" => format!("{kind} {coords}"),
@@ -284,7 +362,20 @@ fn measurement_row(thermogram: &Thermogram, m: &Measurement, unit: TempUnit) -> 
         ),
         None => "—".into(),
     };
-    ActionRow::builder().title(&value).subtitle(subtitle.trim_end()).build()
+    row.set_title(&value);
+    row.set_subtitle(subtitle.trim_end());
+}
+
+fn measurement_label(m: &Measurement) -> &str {
+    match m {
+        Measurement::Spot { label, .. }
+        | Measurement::Endpoint { label, .. }
+        | Measurement::Area { label, .. }
+        | Measurement::Line { label, .. }
+        | Measurement::Ellipse { label, .. }
+        | Measurement::Alarm { label, .. }
+        | Measurement::Difference { label, .. } => label,
+    }
 }
 
 /// (translated kind, user-assigned label, coordinate string) for a
