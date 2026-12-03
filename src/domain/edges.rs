@@ -62,12 +62,13 @@ pub fn thermal_with_edges(
     let (kf, k_x, k_y) = (f64::from(k), f64::from(k) / sx, f64::from(k) / sy);
     // The photo at that scale. A tiny destination (corrupt or unusual
     // geometry) would make it huge: refuse rather than allocate it.
-    let (vis_wf, vis_hf) = (visual.width() as f64 * k_x, visual.height() as f64 * k_y);
+    // Checked on the rounded, at-least-one-pixel sizes that are allocated.
+    let vis_wf = (visual.width() as f64 * k_x).round().max(1.0);
+    let vis_hf = (visual.height() as f64 * k_y).round().max(1.0);
     if vis_wf * vis_hf > MAX_PHOTO_FACTOR * f64::from(out_w) * f64::from(out_h) {
         return None;
     }
-    let vis_w = (vis_wf.round() as u32).max(1);
-    let vis_h = (vis_hf.round() as u32).max(1);
+    let (vis_w, vis_h) = (vis_wf as u32, vis_hf as u32);
     let photo = luma(&imageops::resize(
         &to_rgb_image(visual)?,
         vis_w,

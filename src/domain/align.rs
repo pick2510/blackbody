@@ -122,7 +122,13 @@ pub fn fit(
     if [src.width, src.height, dst.width, dst.height].contains(&0) {
         return None;
     }
+    if cancelled() {
+        return None;
+    }
     let coarse = Level::new(reference, photo, geometry, COARSE_WIDTH)?;
+    if cancelled() {
+        return None;
+    }
     let fine = Level::new(reference, photo, geometry, FINE_WIDTH)?;
 
     // Coarse: the whole range. Shifts are in coarse working pixels.
@@ -183,21 +189,22 @@ struct Level {
 }
 
 impl Level {
-    /// `None` if the photo's working grid would exceed `MAX_GRID_PIXELS`.
+    /// `None` if either working grid would exceed `MAX_GRID_PIXELS`.
     fn new(reference: &LumaF, photo: &LumaF, geometry: &PipGeometry, width: f64) -> Option<Level> {
         let (src, dst) = (geometry.source, geometry.destination);
         // Working grid: the source area at about `width` pixels wide.
         let f = width / f64::from(src.width);
-        let wh = (f64::from(src.height) * f).round().max(8.0) as u32;
-        let reference = Directions::of(&resize(reference, width.round() as u32, wh));
+        let (rw, rh) = (width.round(), (f64::from(src.height) * f).round().max(8.0));
         // Photo at the working scale: p working pixels per visual pixel.
         let p = f / (f64::from(dst.width) / f64::from(src.width));
-        let (pw, ph) = (f64::from(photo.width()) * p, f64::from(photo.height()) * p);
-        if pw * ph > MAX_GRID_PIXELS {
+        let pw = (f64::from(photo.width()) * p).round().max(1.0);
+        let ph = (f64::from(photo.height()) * p).round().max(1.0);
+        // Check the sizes actually allocated, before allocating either.
+        if rw * rh > MAX_GRID_PIXELS || pw * ph > MAX_GRID_PIXELS {
             return None;
         }
-        let photo =
-            Directions::of(&resize(photo, (pw.round() as u32).max(1), (ph.round() as u32).max(1)));
+        let reference = Directions::of(&resize(reference, rw as u32, rh as u32));
+        let photo = Directions::of(&resize(photo, pw as u32, ph as u32));
         let centre = (
             (dst.x as f64 + f64::from(dst.width) / 2.0) * p,
             (dst.y as f64 + f64::from(dst.height) / 2.0) * p,
@@ -419,6 +426,16 @@ mod tests {
         let geometry = PipGeometry { source: rect(0, 0, 100, 80), destination: rect(0, 0, 1, 1) };
         let reference = scene(100, 80);
         let photo = LumaF::from_pixel(2000, 1500, Luma([100.0]));
+        assert!(fit(&reference, &photo, &geometry, || false).is_none());
+    }
+
+    /// A one-column source would make the reference grid huge.
+    #[test]
+    fn thin_source_is_refused() {
+        let geometry =
+            PipGeometry { source: rect(0, 0, 1, 480), destination: rect(0, 0, 400, 300) };
+        let reference = LumaF::from_pixel(1, 480, Luma([100.0]));
+        let photo = LumaF::from_pixel(400, 300, Luma([100.0]));
         assert!(fit(&reference, &photo, &geometry, || false).is_none());
     }
 
