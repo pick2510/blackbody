@@ -204,7 +204,7 @@ impl AppState {
     }
 
     /// The caption under the checkbox: what the automatic fit decided.
-    fn update_alignment_status(&self) {
+    pub(super) fn update_alignment_status(&self) {
         let status = &self.ui.palette.alignment.status;
         let text = if !self.align_auto.get() {
             gettext("Using the camera's alignment.")

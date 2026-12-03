@@ -343,6 +343,9 @@ impl AppState {
         self.ui.canvas.placeholder.set_visible(false);
         self.populate_info_sidebar(None);
         self.cancel_auto_alignment();
+        self.auto_adjust.set(None);
+        self.update_alignment_status();
+        self.set_edges_available(false);
         self.measurements.borrow_mut().clear();
         self.dragged_spot.set(None);
         self.populate_measurements_sidebar();
