@@ -38,8 +38,10 @@ pub fn upscale_factor(geometry: &PipGeometry) -> u32 {
 }
 
 /// Thermal mode: the thermal render, upscaled by `upscale_factor`, with the
-/// photo's edges blended in at `opacity` (0–1). Only the part of the thermal
-/// image that the photo covers gets edges. `None` if the geometry is invalid.
+/// photo's edges blended in at `opacity` (0–1). Every part of the thermal
+/// image that the photo covers gets edges, not just the inset the camera
+/// shows: the geometry's mapping extends linearly beyond it. `None` if the
+/// geometry is invalid.
 pub fn thermal_with_edges(
     render: &ImgVec<RGB8>,
     visual: &ImgVec<RGB8>,
@@ -87,13 +89,7 @@ pub fn thermal_with_edges(
     });
     let covered = |u: u32, v: u32| {
         let (x, y) = (i64::from(u) + off_x, i64::from(v) + off_y);
-        let in_photo = x >= 0 && y >= 0 && x < i64::from(vis_w) && y < i64::from(vis_h);
-        let (tx, ty) = (i64::from(u / k), i64::from(v / k));
-        let in_source = tx >= src.x
-            && ty >= src.y
-            && tx < src.x + i64::from(src.width)
-            && ty < src.y + i64::from(src.height);
-        in_photo && in_source
+        x >= 0 && y >= 0 && x < i64::from(vis_w) && y < i64::from(vis_h)
     };
     let out = blend_detail(&base, &aligned, opacity, covered);
     Some(to_imgvec(out))
@@ -263,6 +259,24 @@ mod tests {
             assert_eq!(out[(x, 10usize)], GREY, "x = {x}");
         }
         assert_ne!(out[(29usize, 10usize)], GREY);
+    }
+
+    /// The camera's inset is only the middle of the thermal image, but the
+    /// photo covers all of it: edges outside the inset must show too.
+    #[test]
+    fn edges_extend_beyond_the_inset() {
+        let render = solid(GREY, 20, 10);
+        // Photo with a vertical black/white edge at x = 6, which maps to
+        // thermal x = 3, left of the inset starting at thermal x = 5.
+        let px = (0..40 * 20)
+            .map(|i| if i % 40 < 6 { RGB8::new(0, 0, 0) } else { RGB8::new(255, 255, 255) })
+            .collect();
+        let visual = Img::new(px, 40, 20);
+        let g = geometry(rect(5, 0, 10, 10), rect(10, 0, 20, 20));
+        let out = thermal_with_edges(&render, &visual, &g, 1.0).unwrap();
+        // Upscale 2: the edge lies at output x = 6, inset starts at 10.
+        assert!(out[(5usize, 10usize)].r < GREY.r);
+        assert!(out[(6usize, 10usize)].r > GREY.r);
     }
 
     #[test]
