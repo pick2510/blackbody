@@ -114,8 +114,16 @@ jobs:
           sed -i -E 's#^"[^"]*lib[/\\]+gdk-pixbuf-2\.0#"lib/gdk-pixbuf-2.0#' \
             "$OUT/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
           grep -E '^"' "$OUT/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
-          if grep -qiE 'msys64|_temp|^"/' "$OUT/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"; then
-            echo "error: loaders.cache still has absolute paths" >&2
+          # Every loader line (the .dll paths; the file may use CRLF) must
+          # now be relative, and there must be some.
+          CACHE="$OUT/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+          absolute="$(grep -iE '\.dll"[[:space:]]*$' "$CACHE" | grep -v '^"lib/' || true)"
+          if [ -n "$absolute" ]; then
+            echo "error: loaders.cache still has absolute paths: $absolute" >&2
+            exit 1
+          fi
+          if ! grep -qE '^"lib/gdk-pixbuf-2\.0.*\.dll"' "$CACHE"; then
+            echo "error: loaders.cache lists no loaders" >&2
             exit 1
           fi
           for f in "$OUT/blackbody.exe" "$OUT"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll \
